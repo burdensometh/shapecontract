@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "name": "dynamic-batched-matmul",
+  "inputs": [
+    {"name": "x", "shape": ["B", 2, 3], "upper_bounds": {"B": 16}},
+    {"name": "w", "shape": [1, 3, 2]}
+  ],
+  "nodes": [
+    {"name": "project", "op": "matmul", "inputs": ["x", "w"], "outputs": ["projected"]},
+    {"name": "scores", "op": "reduce_sum", "inputs": ["projected"], "outputs": ["scores"], "attrs": {"axes": [-1]}}
+  ],
+  "outputs": ["projected", "scores"]
+}

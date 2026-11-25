@@ -1,0 +1,34 @@
+{
+  "inputs": [
+    [
+      "x",
+      [
+        2,
+        3
+      ]
+    ],
+    [
+      "bias",
+      [
+        3
+      ]
+    ]
+  ],
+  "name": "legacy-bias",
+  "nodes": [
+    {
+      "attrs": {},
+      "inputs": [
+        "x",
+        "bias"
+      ],
+      "name": "biased",
+      "op": "add",
+      "output": "y"
+    }
+  ],
+  "outputs": [
+    0
+  ],
+  "version": 1
+}
