@@ -6,9 +6,15 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from ..constraints.expr import DimExpr, parse_dim, shape_product
-from ..constraints.system import ConstraintSystem
+from ..constraints.system import (
+    BroadcastProvenance,
+    BroadcastSide,
+    ConstraintSystem,
+    TraceLink,
+)
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
 from ..graph.model import Layout, Model, Node, SourceRef
+from .axis_trace import trace_axis_chain
 
 
 Shape = tuple[DimExpr, ...]
@@ -20,6 +26,21 @@ class TensorInfo:
     dtype: str
     layout: Layout
     producer: str
+
+
+@dataclass(frozen=True, slots=True)
+class BroadcastOperand:
+    """One side of a broadcast condition at a graph node.
+
+    ``shape`` is the axis segment compared by broadcasting: the full shape
+    for ``add``/``mul`` and the batch prefix for ``matmul``.  Segment axis
+    indices coincide with the tensor's own axes because the segment is a
+    prefix of the shape.
+    """
+
+    name: str
+    info: TensorInfo
+    shape: Shape
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +92,7 @@ class InferenceEngine:
         for node in model.nodes:
             inputs = [tensors[name] for name in node.inputs]
             try:
-                outputs = self._infer_node(node, inputs, system)
+                outputs = self._infer_node(node, inputs, system, tensors, model)
             except ContractError:
                 raise
             except (IndexError, TypeError, ValueError) as exc:
@@ -98,6 +119,8 @@ class InferenceEngine:
         node: Node,
         inputs: list[TensorInfo],
         system: ConstraintSystem,
+        tensors: Mapping[str, TensorInfo],
+        model: Model,
     ) -> list[TensorInfo]:
         op = node.op
         if op == "identity":
@@ -105,12 +128,19 @@ class InferenceEngine:
             return [inputs[0]]
         if op in {"add", "mul"}:
             self._arity(node, inputs, 2)
-            shape = self._broadcast_shapes(node, inputs[0].shape, inputs[1].shape, system)
+            shape = self._broadcast_shapes(
+                node,
+                BroadcastOperand(node.inputs[0], inputs[0], inputs[0].shape),
+                BroadcastOperand(node.inputs[1], inputs[1], inputs[1].shape),
+                system,
+                tensors,
+                model,
+            )
             self._same_dtype(node, inputs)
             return [TensorInfo(shape, inputs[0].dtype, Layout.ANY, node.name)]
         if op == "matmul":
             self._arity(node, inputs, 2)
-            return [self._matmul(node, inputs[0], inputs[1], system)]
+            return [self._matmul(node, inputs[0], inputs[1], system, tensors, model)]
         if op == "reshape":
             self._arity(node, inputs, 1)
             return [self._reshape(node, inputs[0], system)]
@@ -137,23 +167,100 @@ class InferenceEngine:
     def _broadcast_shapes(
         self,
         node: Node,
-        left: Shape,
-        right: Shape,
+        left: BroadcastOperand,
+        right: BroadcastOperand,
         system: ConstraintSystem,
+        tensors: Mapping[str, TensorInfo],
+        model: Model,
     ) -> Shape:
-        rank = max(len(left), len(right))
-        padded_left = (DimExpr.const(1),) * (rank - len(left)) + left
-        padded_right = (DimExpr.const(1),) * (rank - len(right)) + right
+        left_shape = left.shape
+        right_shape = right.shape
+        rank = max(len(left_shape), len(right_shape))
+        left_pad = rank - len(left_shape)
+        right_pad = rank - len(right_shape)
+        padded_left = (DimExpr.const(1),) * left_pad + left_shape
+        padded_right = (DimExpr.const(1),) * right_pad + right_shape
         result: list[DimExpr] = []
         for axis, (first, second) in enumerate(zip(padded_left, padded_right)):
-            fact = self._fact(
-                node,
-                f"broadcast:{axis}",
-                f"node {node.name} requires {first} and {second} to broadcast at axis {axis}",
+            left_local_axis = axis - left_pad
+            right_local_axis = axis - right_pad
+            left_axis = None if left_local_axis < 0 else left_local_axis
+            right_axis = None if right_local_axis < 0 else right_local_axis
+            left_side = self._build_side(
+                model, node, tensors, left.name, left.info, first, left_axis
             )
-            system.add_broadcast(first, second, fact)
+            right_side = self._build_side(
+                model, node, tensors, right.name, right.info, second, right_axis
+            )
+            origin = BroadcastProvenance(
+                node=node.name,
+                op=node.op,
+                axis=axis,
+                left=left_side,
+                right=right_side,
+                source=node.source,
+            )
+            message = self._broadcast_fact_message(node, axis, origin)
+            fact = Fact(
+                f"node:{node.name}:broadcast:{axis}",
+                message,
+                source=node.source,
+                owner=node.name,
+                data={"provenance": origin.to_dict()},
+            )
+            system.add_broadcast(first, second, fact, origin)
             result.append(DimExpr.broadcast(first, second))
         return tuple(result)
+
+    @staticmethod
+    def _build_side(
+        model: Model,
+        node: Node,
+        tensors: Mapping[str, TensorInfo],
+        tensor_name: str,
+        info: TensorInfo,
+        expression: DimExpr,
+        axis: int | None,
+    ) -> BroadcastSide:
+        if axis is None:
+            # Right-alignment inserted an implicit leading unit dimension;
+            # there is no coordinate on the source tensor to trace.
+            trace: tuple[TraceLink, ...] = ()
+        else:
+            trace = trace_axis_chain(
+                model,
+                tensors,
+                tensor_name,
+                axis,
+                site_node=node.name,
+            )
+        return BroadcastSide(
+            tensor=tensor_name,
+            axis=axis,
+            expression=str(expression),
+            producer=info.producer,
+            trace=trace,
+        )
+
+    @staticmethod
+    def _broadcast_fact_message(node: Node, axis: int, origin: BroadcastProvenance) -> str:
+        def describe(side: BroadcastSide) -> str:
+            if side.axis is None:
+                source = f"implicit leading 1 on {side.tensor}"
+            else:
+                source = f"{side.tensor} axis {side.axis}"
+            chain = " <- ".join(
+                f"{link.tensor}[{link.axis}]{' via ' + link.rule if link.rule != 'broadcast' else ''}"
+                for link in side.trace
+                if link.rule != "broadcast"
+            )
+            suffix = f" (propagated from {chain})" if chain else ""
+            return f"expression {side.expression} at {source}{suffix}"
+
+        return (
+            f"node {node.name} ({node.op}) requires {describe(origin.left)} "
+            f"and {describe(origin.right)} to broadcast at aligned axis {axis}"
+        )
 
     def _matmul(
         self,
@@ -161,6 +268,8 @@ class InferenceEngine:
         left: TensorInfo,
         right: TensorInfo,
         system: ConstraintSystem,
+        tensors: Mapping[str, TensorInfo],
+        model: Model,
     ) -> TensorInfo:
         if len(left.shape) < 2 or len(right.shape) < 2:
             raise ValueError("matmul inputs must have rank at least two")
@@ -170,7 +279,14 @@ class InferenceEngine:
             right.shape[-2],
             self._fact(node, "inner", f"matmul inner dimensions {left.shape[-1]} and {right.shape[-2]} must match"),
         )
-        batch = self._broadcast_shapes(node, left.shape[:-2], right.shape[:-2], system)
+        batch = self._broadcast_shapes(
+            node,
+            BroadcastOperand(node.inputs[0], left, left.shape[:-2]),
+            BroadcastOperand(node.inputs[1], right, right.shape[:-2]),
+            system,
+            tensors,
+            model,
+        )
         return TensorInfo(batch + (left.shape[-2], right.shape[-1]), left.dtype, Layout.ANY, node.name)
 
     def _reshape(

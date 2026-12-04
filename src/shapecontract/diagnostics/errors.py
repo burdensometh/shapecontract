@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
@@ -31,14 +31,28 @@ class Fact:
     message: str
     source: SourceRef | None = None
     owner: str | None = None
+    # Structured, machine-readable evidence (for example a broadcast
+    # provenance record).  It is carried through envelopes as fact extensions
+    # and never replaces the stable id/message/source fields.
+    data: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def provenance(self) -> Mapping[str, Any] | None:
+        """Return structured provenance attached to this fact, if any."""
+
+        value = self.data.get("provenance") or self.data.get("broadcast")
+        return value if isinstance(value, Mapping) else None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "id": self.fact_id,
             "message": self.message,
             "owner": self.owner,
             "source": None if self.source is None else self.source.render(),
         }
+        if self.data:
+            result["data"] = dict(self.data)
+        return result
 
 
 class ContractError(Exception):
@@ -50,6 +64,7 @@ class ContractError(Exception):
         stage: str,
         facts: Iterable[Fact] = (),
         details: Mapping[str, Any] | None = None,
+        conflict: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -57,15 +72,19 @@ class ContractError(Exception):
         self.stage = stage
         self.facts = tuple(facts)
         self.details = dict(details or {})
+        self.conflict = dict(conflict) if conflict is not None else None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "code": self.code.value,
             "message": self.message,
             "stage": self.stage,
             "facts": [fact.to_dict() for fact in self.facts],
             "details": self.details,
         }
+        if self.conflict is not None:
+            payload["conflict"] = self.conflict
+        return payload
 
     def __str__(self) -> str:
         return f"{self.code.value} [{self.stage}] {self.message}"

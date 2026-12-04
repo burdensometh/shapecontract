@@ -5,8 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 
-from ..diagnostics.errors import ContractError, Fact
-from .system import Broadcast, ConstraintSystem, Equality, Range, SolveResult
+from ..diagnostics.errors import ContractError, ErrorCode, Fact
+from .system import (
+    Broadcast,
+    BroadcastViolation,
+    ConstraintSystem,
+    Equality,
+    Range,
+    SolveResult,
+    format_broadcast_message,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +29,89 @@ class ConflictCore:
     facts: tuple[Fact, ...]
     message: str
     checks: int
+
+
+@dataclass(frozen=True, slots=True)
+class BroadcastConflictReport:
+    """Stable, minimal set of broadcast conditions that fail under bindings.
+
+    Unlike :func:`reduced_conflict`, which returns one inclusion-minimal
+    unsatisfiable core (and therefore collapses independent axis failures),
+    this report keeps every distinct failed per-axis condition while dropping
+    legal ``1``/equal axes and deduplicating causal facts.  It is the
+    structured payload attached to broadcast ``SC2001`` bind errors.
+    """
+
+    violations: tuple[BroadcastViolation, ...]
+    facts: tuple[Fact, ...]
+    message: str
+
+    @property
+    def fact_ids(self) -> tuple[str, ...]:
+        return tuple(fact.fact_id for fact in self.facts)
+
+    @property
+    def condition_ids(self) -> tuple[str, ...]:
+        return tuple(violation.fact_id for violation in self.violations)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "kind": "broadcast",
+            "count": len(self.violations),
+            "conditions": [violation.to_dict() for violation in self.violations],
+            "fact_ids": [fact.fact_id for fact in self.facts],
+            "message": self.message,
+        }
+
+
+def broadcast_conflicts(
+    system: ConstraintSystem,
+    bindings: Mapping[str, int],
+) -> BroadcastConflictReport:
+    """Collect all broadcast violations for fully concrete ``bindings``.
+
+    The bindings must evaluate every broadcast operand; unresolved
+    expressions are skipped (they are not failures yet).  Ordering and
+    deduplication are deterministic.
+    """
+
+    violations = system.collect_broadcast_violations(dict(bindings))
+    facts = tuple(
+        _unique_facts(fact for violation in violations for fact in violation.causes)
+    )
+    return BroadcastConflictReport(
+        violations=violations,
+        facts=facts,
+        message=format_broadcast_message(violations),
+    )
+
+
+def broadcast_conflict_core(
+    system: ConstraintSystem,
+    initial: Mapping[str, int] | None = None,
+) -> BroadcastConflictReport | None:
+    """Run ``system.solve`` and return its broadcast conflict report.
+
+    Returns ``None`` when the system solves.  Equality/range contradictions
+    are re-raised unchanged because this helper specializes in broadcast
+    provenance.  The live violation objects are attached to the raised
+    broadcast error by the solver.
+    """
+
+    try:
+        system.solve(initial)
+    except ContractError as error:
+        if error.code is not ErrorCode.SHAPE_CONTRADICTION or error.details.get(
+            "conflict_kind"
+        ) != "broadcast":
+            raise
+        violations = tuple(getattr(error, "broadcast_violations", ()))
+        return BroadcastConflictReport(
+            violations=violations,
+            facts=tuple(error.facts),
+            message=error.message,
+        )
+    return None
 
 
 def describe(system: ConstraintSystem) -> tuple[ConstraintRecord, ...]:
@@ -78,8 +169,19 @@ def select_facts(system: ConstraintSystem, fact_ids: Iterable[str]) -> Constrain
     return ConstraintSystem(
         equalities=[item for item in system.equalities if item.fact.fact_id in selected],
         ranges=[item for item in system.ranges if item.fact.fact_id in selected],
-        broadcasts=[item for item in system.broadcasts if item.fact.fact_id in selected],
+        broadcasts=[
+            Broadcast(item.left, item.right, item.fact, item.origin)
+            for item in system.broadcasts
+            if item.fact.fact_id in selected
+        ],
     )
+
+
+def _unique_facts(facts: Iterable[Fact]) -> tuple[Fact, ...]:
+    by_id: dict[str, Fact] = {}
+    for fact in facts:
+        by_id.setdefault(fact.fact_id, fact)
+    return tuple(by_id[key] for key in sorted(by_id))
 
 
 def verify_solution(system: ConstraintSystem, result: SolveResult) -> tuple[str, ...]:

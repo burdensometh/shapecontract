@@ -74,9 +74,11 @@ class DiagnosticEnvelope:
                 fact.owner,
                 None if fact.source is None else fact.source.render(),
                 _origin_for(fact),
+                extensions=dict(fact.data),
             )
             for fact in error.facts
         )
+        conflict_payload = conflict if conflict is not None else getattr(error, "conflict", None)
         return cls(
             version,
             error.code.value,
@@ -84,7 +86,7 @@ class DiagnosticEnvelope:
             error.stage,
             facts,
             dict(error.details),
-            None if conflict is None else dict(conflict),
+            None if conflict_payload is None else dict(conflict_payload),
             None if memory is None else dict(memory),
         )
 
