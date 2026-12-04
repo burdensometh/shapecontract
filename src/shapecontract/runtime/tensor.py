@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import struct
+import sys
 from dataclasses import dataclass
 from functools import reduce
 from itertools import product
@@ -9,6 +11,28 @@ from operator import mul
 from typing import Callable, Iterable, Iterator, Sequence
 
 from ..graph.model import Layout
+
+
+DTYPE_ITEMSIZE = {"float32": 4, "float64": 8, "int32": 4, "int64": 8}
+
+_STRUCT_CODE = {"float32": "f", "float64": "d", "int32": "i", "int64": "q"}
+_NATIVE_BYTEORDER = "<" if sys.byteorder == "little" else ">"
+
+
+def pack_values(dtype: str, values: Sequence[int | float]) -> bytes:
+    """Pack tensor values into the native-endian dense byte representation."""
+
+    code = _STRUCT_CODE[dtype]
+    return struct.pack(f"{_NATIVE_BYTEORDER}{len(values)}{code}", *values)
+
+
+def unpack_bytes(dtype: str, raw: bytes) -> tuple[int | float, ...]:
+    """Unpack a dense native-endian byte region into tensor values."""
+
+    code = _STRUCT_CODE[dtype]
+    size = DTYPE_ITEMSIZE[dtype]
+    count = len(raw) // size
+    return tuple(struct.unpack(f"{_NATIVE_BYTEORDER}{count}{code}", raw[: count * size]))
 
 
 def element_count(shape: Sequence[int]) -> int:
@@ -38,6 +62,8 @@ class Tensor:
     data: tuple[int | float, ...]
     dtype: str = "float32"
     layout: Layout = Layout.ANY
+    backing: object | None = None
+    backing_offset: int = 0
 
     def __post_init__(self) -> None:
         if len(self.data) != element_count(self.shape):
@@ -46,6 +72,45 @@ class Tensor:
             )
         if self.dtype not in {"float32", "float64", "int32", "int64"}:
             raise ValueError(f"unsupported dtype {self.dtype!r}")
+        if self.backing_offset < 0:
+            raise ValueError("backing_offset must be non-negative")
+
+    @classmethod
+    def from_buffer(
+        cls,
+        backing: object,
+        shape: Sequence[int],
+        *,
+        dtype: str = "float32",
+        layout: Layout = Layout.ANY,
+        offset: int = 0,
+    ) -> "Tensor":
+        """Snapshot a dense packed byte buffer into an immutable tensor.
+
+        The decoded values are copied into the tensor's tuple at construction
+        time, so later mutation of ``backing`` (including an output buffer
+        committing into shared storage) cannot change what operators read.
+        The original backing object and byte offset are retained for storage
+        aliasing analysis.
+        """
+
+        if dtype not in DTYPE_ITEMSIZE:
+            raise ValueError(f"unsupported dtype {dtype!r}")
+        concrete = tuple(int(dim) for dim in shape)
+        needed = element_count(concrete) * DTYPE_ITEMSIZE[dtype]
+        view = memoryview(backing)  # type: ignore[arg-type]
+        if view.format != "B" or view.itemsize != 1:
+            view = view.cast("B")
+        if offset < 0 or offset + needed > view.nbytes:
+            raise ValueError(
+                f"buffer region [{offset}, {offset + needed}) is outside a {view.nbytes}-byte backing"
+            )
+        values = unpack_bytes(dtype, bytes(view[offset : offset + needed]))
+        return cls(concrete, values, dtype, layout, backing=backing, backing_offset=int(offset))
+
+    # Naming aliases for buffer-backed construction.
+    from_bytes = from_buffer
+    from_byte_buffer = from_buffer
 
     @classmethod
     def from_nested(

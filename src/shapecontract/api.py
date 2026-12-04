@@ -19,6 +19,13 @@ from .memory.capacity import CapacityAnalyzer, CapacityEnvelope
 from .memory.planner import MemoryPlan, MemoryPlanner
 from .memory.timeline import MemoryTimeline, build_timeline
 from .runtime.bindings import BoundRequest, RequestBinder
+from .runtime.buffers import (
+    AliasPolicy,
+    BufferAdmission,
+    OutputBuffer,
+    admit_output_buffers,
+    commit_buffer_outputs,
+)
 from .runtime.executor import Executor, FaultHooks
 from .runtime.tensor import Tensor
 from .verification.checker import DifferentialChecker, VerificationResult
@@ -30,6 +37,7 @@ class PreparedRequest:
     plan: MemoryPlan
     cache_hit: bool
     cache_key: str
+    buffer_admission: BufferAdmission | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +46,8 @@ class RunResult:
     bindings: Mapping[str, int]
     plan: MemoryPlan
     cache_hit: bool
+    buffers: Mapping[str, OutputBuffer] | None = None
+    buffer_admission: BufferAdmission | None = None
 
 
 class _PlanCache:
@@ -56,6 +66,31 @@ class _PlanCache:
     def size(self) -> int:
         with self._lock:
             return len(self._plans)
+
+
+def _first_not_none(*values: Any) -> Any:
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _resolve_buffer_policy(
+    alias_policy: AliasPolicy | str | bool | None,
+    allow_input_overwrite: bool | None,
+    allow_overwrite: bool | None,
+    preserve_inputs: bool | None,
+) -> tuple[AliasPolicy | str | bool | None, bool | None]:
+    """Normalize the several policy spellings accepted by the facade."""
+
+    if preserve_inputs is not None:
+        return (
+            AliasPolicy.PRESERVE_INPUTS if preserve_inputs else AliasPolicy.ACCEPT_OVERWRITE,
+            None,
+        )
+    if allow_overwrite is not None:
+        return alias_policy, bool(allow_overwrite)
+    return alias_policy, allow_input_overwrite
 
 
 class ContractModel:
@@ -157,16 +192,48 @@ class ContractModel:
         *,
         budget_bytes: int | None = None,
         hooks: FaultHooks | None = None,
+        output_buffers: Any = None,
+        buffers: Any = None,
+        outputs: Any = None,
+        input_buffers: Any = None,
+        alias_policy: AliasPolicy | str | bool | None = None,
+        allow_input_overwrite: bool | None = None,
+        allow_overwrite: bool | None = None,
+        preserve_inputs: bool | None = None,
     ) -> PreparedRequest:
-        """Validate and plan without allocating or executing numeric buffers."""
+        """Validate and plan without allocating or executing numeric buffers.
+
+        When ``output_buffers`` (or the ``buffers``/``outputs`` aliases) is
+        supplied, the caller-owned output buffers are admitted -- capacity,
+        dtype, layout, pairwise overlap and input-storage aliasing -- before
+        any plan is committed or any buffer byte is written.  The admission
+        is attached to the returned :class:`PreparedRequest` and reused by
+        :meth:`run_prepared`.
+        """
 
         hooks = hooks or FaultHooks()
         bound = self._binder.bind(self.model, self.inference, inputs)
         hooks.fire("after_bind", bound.inputs)
+        buffer_admission = None
+        targets = _first_not_none(output_buffers, buffers, outputs)
+        if targets is not None:
+            policy, overwrite = _resolve_buffer_policy(
+                alias_policy, allow_input_overwrite, allow_overwrite, preserve_inputs
+            )
+            buffer_admission = admit_output_buffers(
+                self.model,
+                self.inference,
+                bound.shapes,
+                targets,
+                tensors=bound.inputs,
+                input_buffers=input_buffers,
+                alias_policy=policy,
+                allow_input_overwrite=overwrite,
+            )
         key = self._cache_key(bound, budget_bytes)
         cached = self._cache.get(key)
         if cached is not None:
-            return PreparedRequest(bound, cached, True, key)
+            return PreparedRequest(bound, cached, True, key, buffer_admission)
         plan = self._planner.plan(
             self.model,
             self.inference,
@@ -175,14 +242,43 @@ class ContractModel:
         )
         hooks.fire("after_plan_before_commit", bound.inputs)
         committed = self._cache.commit(key, plan)
-        return PreparedRequest(bound, committed, committed is not plan, key)
+        return PreparedRequest(bound, committed, committed is not plan, key, buffer_admission)
 
     def run_prepared(
         self,
         prepared: PreparedRequest,
         *,
         hooks: FaultHooks | None = None,
+        output_buffers: Any = None,
+        buffers: Any = None,
+        outputs: Any = None,
+        input_buffers: Any = None,
+        alias_policy: AliasPolicy | str | bool | None = None,
+        allow_input_overwrite: bool | None = None,
+        allow_overwrite: bool | None = None,
+        preserve_inputs: bool | None = None,
     ) -> RunResult:
+        # Buffer admission is a pre-execution gate: every capacity/layout/
+        # overlap/alias violation raises here, before the executor touches any
+        # operator or any caller buffer.
+        targets = _first_not_none(output_buffers, buffers, outputs)
+        if targets is not None:
+            policy, overwrite = _resolve_buffer_policy(
+                alias_policy, allow_input_overwrite, allow_overwrite, preserve_inputs
+            )
+            admission = admit_output_buffers(
+                self.model,
+                self.inference,
+                prepared.bound.shapes,
+                targets,
+                tensors=prepared.bound.inputs,
+                input_buffers=input_buffers,
+                alias_policy=policy,
+                allow_input_overwrite=overwrite,
+            )
+        else:
+            admission = prepared.buffer_admission
+
         outputs = self._executor.execute(self.model, prepared.bound.inputs, hooks=hooks)
         for name, tensor in outputs.items():
             expected = prepared.bound.shapes[name]
@@ -193,6 +289,18 @@ class ContractModel:
                     stage="execute",
                     facts=(Fact(f"output:{name}:shape", "executor and shape contract disagree", owner=name),),
                 )
+        if admission is not None:
+            # All nodes succeeded; only now are caller buffers written.  The
+            # commit itself is transactional and rolls back on failure.
+            commit_buffer_outputs(admission, outputs)
+            return RunResult(
+                outputs,
+                prepared.bound.bindings,
+                prepared.plan,
+                prepared.cache_hit,
+                buffers=admission.targets,
+                buffer_admission=admission,
+            )
         return RunResult(outputs, prepared.bound.bindings, prepared.plan, prepared.cache_hit)
 
     def run(
@@ -201,9 +309,72 @@ class ContractModel:
         *,
         budget_bytes: int | None = None,
         hooks: FaultHooks | None = None,
+        output_buffers: Any = None,
+        buffers: Any = None,
+        outputs: Any = None,
+        input_buffers: Any = None,
+        alias_policy: AliasPolicy | str | bool | None = None,
+        allow_input_overwrite: bool | None = None,
+        allow_overwrite: bool | None = None,
+        preserve_inputs: bool | None = None,
     ) -> RunResult:
-        prepared = self.prepare(inputs, budget_bytes=budget_bytes, hooks=hooks)
+        targets = _first_not_none(output_buffers, buffers, outputs)
+        prepared = self.prepare(
+            inputs,
+            budget_bytes=budget_bytes,
+            hooks=hooks,
+            output_buffers=targets,
+            input_buffers=input_buffers,
+            alias_policy=alias_policy,
+            allow_input_overwrite=allow_input_overwrite,
+            allow_overwrite=allow_overwrite,
+            preserve_inputs=preserve_inputs,
+        )
         return self.run_prepared(prepared, hooks=hooks)
+
+    def run_into(
+        self,
+        inputs: Mapping[str, Tensor],
+        output_buffers: Any,
+        *,
+        budget_bytes: int | None = None,
+        hooks: FaultHooks | None = None,
+        input_buffers: Any = None,
+        alias_policy: AliasPolicy | str | bool | None = None,
+        allow_input_overwrite: bool | None = None,
+        allow_overwrite: bool | None = None,
+        preserve_inputs: bool | None = None,
+    ) -> RunResult:
+        """Run one request and commit every output into caller-provided buffers."""
+
+        return self.run(
+            inputs,
+            budget_bytes=budget_bytes,
+            hooks=hooks,
+            output_buffers=output_buffers,
+            input_buffers=input_buffers,
+            alias_policy=alias_policy,
+            allow_input_overwrite=allow_input_overwrite,
+            allow_overwrite=allow_overwrite,
+            preserve_inputs=preserve_inputs,
+        )
+
+    # Descriptive alias for callers that prefer the buffer-centric name.
+    run_with_output_buffers = run_into
+
+    def run_with_buffers(
+        self,
+        inputs: Mapping[str, Tensor],
+        *,
+        output_buffers: Any = None,
+        buffers: Any = None,
+        outputs: Any = None,
+        **options: Any,
+    ) -> RunResult:
+        """Run with caller-provided buffers under the ``buffers=`` spelling."""
+
+        targets = _first_not_none(output_buffers, buffers, outputs)
+        return self.run(inputs, output_buffers=targets, **options)
 
     def verify(self, result: RunResult, inputs: Mapping[str, Tensor]) -> VerificationResult:
         """Compare a completed run with the independent small-array executor."""
