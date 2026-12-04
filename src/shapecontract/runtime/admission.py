@@ -60,10 +60,23 @@ class AdmissionController:
             return sum(item.bytes for item in self._reservations.values())
 
     def symbolic(self, envelope: CapacityEnvelope) -> AdmissionDecision:
+        """Decide before any array arrives, using the symbolic envelope only.
+
+        The decision never treats an upper bound as an allocation size.  It
+        uses the same tri-state rule as the concrete budget check so the
+        pre-request and post-request conclusions cannot contradict each
+        other: the lower peak rejects outright, the conservative upper peak
+        accepts every admissible binding, and anything in between is deferred
+        until the real binding is known.
+        """
+
+        from ..memory.capacity import BudgetStatus
+
         with self._lock:
             reserved = sum(item.bytes for item in self._reservations.values())
             available = self.capacity_bytes - reserved
-        if envelope.peak_lower_bytes > available:
+        verdict = envelope.budget_verdict(available)
+        if verdict.status == BudgetStatus.EXCEEDED:
             return AdmissionDecision(
                 AdmissionStatus.REJECTED,
                 envelope.peak_lower_bytes,
@@ -71,28 +84,29 @@ class AdmissionController:
                 reserved,
                 "even the symbolic lower bound exceeds available memory",
             )
-        if envelope.peak_upper_bytes is None:
+        if verdict.status == BudgetStatus.FITS:
             return AdmissionDecision(
-                AdmissionStatus.DEFERRED,
-                None,
-                available,
-                reserved,
-                "symbolic peak has no finite upper bound; wait for concrete shapes",
-            )
-        if envelope.peak_upper_bytes > available:
-            return AdmissionDecision(
-                AdmissionStatus.DEFERRED,
+                AdmissionStatus.ACCEPTED,
                 envelope.peak_upper_bytes,
                 available,
                 reserved,
-                "conservative upper bound exceeds memory but some concrete bindings may fit",
+                "every binding covered by the envelope fits available memory",
             )
+        if envelope.peak_upper_bytes is None:
+            reason = "symbolic peak has no finite upper bound; wait for concrete shapes"
+        elif envelope.peak_achievable_bytes is not None:
+            reason = (
+                "conservative upper bound exceeds memory but the largest achievable joint peak "
+                f"is {envelope.peak_achievable_bytes} bytes; defer to the concrete binding"
+            )
+        else:
+            reason = "conservative upper bound exceeds memory but some concrete bindings may fit"
         return AdmissionDecision(
-            AdmissionStatus.ACCEPTED,
+            AdmissionStatus.DEFERRED,
             envelope.peak_upper_bytes,
             available,
             reserved,
-            "every binding covered by the envelope fits available memory",
+            reason,
         )
 
     def reserve(self, request_id: str, plan: MemoryPlan) -> AdmissionDecision:

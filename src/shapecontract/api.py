@@ -99,9 +99,21 @@ class ContractModel:
     ) -> CapacityEnvelope:
         """Build a conservative pre-request memory envelope.
 
-        Values in ``initial`` may be concrete integers or Interval instances;
-        the analyzer never substitutes this envelope for an actual request
-        plan.
+        The envelope is provisioning guidance, never an allocation.  It keeps
+        three quantities apart:
+
+        * the symbolic lower/upper peaks bound every binding the contract
+          admits, with the upper peak maximizing live tensors independently;
+        * the achievable joint peak (when the finite symbol domain can be
+          enumerated) is the largest peak one real binding reaches, and
+          ``branch_peaks`` flags steps whose conservative sum joins maxima no
+          single binding realizes together;
+        * :meth:`CapacityEnvelope.project_binding` previews the peak step and
+          live tensors for one concrete binding without allocating.
+
+        Values in ``initial`` may be concrete integers or Interval instances.
+        The actual request plan is always built later from concrete request
+        shapes and never substitutes this envelope for buffer sizes.
         """
 
         return CapacityAnalyzer().analyze(self.model, self.inference, initial)
