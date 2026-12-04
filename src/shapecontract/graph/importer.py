@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 from ..constraints.expr import parse_dim
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
+from .migration import migrate_v1
 from .model import Layout, Model, Node, SourceRef, TensorSpec
 
 
@@ -30,7 +31,9 @@ def import_model(payload: Mapping[str, Any], *, document: str = "<memory>") -> M
         raise _format("model root must be an object", document, "$")
     version = payload.get("version", 1)
     if version == 1:
-        normalized = _upgrade_v1(payload, document)
+        # The migration keeps signed axis values verbatim and carries field
+        # provenance in MigrationReport; the returned payload is pure v2.
+        normalized = migrate_v1(payload, document=document).payload
     elif version == 2:
         normalized = dict(payload)
     else:
@@ -105,68 +108,14 @@ def _parse_node(raw: Any, document: str, path: str) -> Node:
 
 
 def _upgrade_v1(payload: Mapping[str, Any], document: str) -> dict[str, Any]:
-    """Normalize the legacy positional input/axis format.
+    """Backwards-compatible wrapper around :func:`graph.migration.migrate_v1`.
 
-    Version 1 represented inputs as ``[name, dims]`` pairs, model outputs as
-    integer node-output indexes, and axis attributes as unsigned indexes.  The
-    upgrade assigns stable names but preserves a ``legacy_path`` in attrs so
-    diagnostics still point at the original document.
+    The structural upgrade, axis-field validation and source provenance now
+    live in :mod:`shapecontract.graph.migration`; this helper returns the
+    clean v2 payload as the previous private API did.
     """
 
-    raw_inputs = _require_list(payload, "inputs", document)
-    inputs: list[dict[str, Any]] = []
-    for index, item in enumerate(raw_inputs):
-        path = f"$.inputs[{index}]"
-        if not isinstance(item, list) or len(item) != 2:
-            raise _format("v1 input must be [name, shape]", document, path)
-        inputs.append(
-            {
-                "name": str(item[0]),
-                "shape": item[1],
-                "dtype": "float32",
-                "layout": "ANY",
-            }
-        )
-
-    raw_nodes = _require_list(payload, "nodes", document)
-    nodes: list[dict[str, Any]] = []
-    produced: list[str] = []
-    for index, raw in enumerate(raw_nodes):
-        path = f"$.nodes[{index}]"
-        if not isinstance(raw, Mapping):
-            raise _format("v1 node must be an object", document, path)
-        name = str(raw.get("name") or f"node_{index}")
-        output = str(raw.get("output") or f"{name}:0")
-        attrs = dict(raw.get("attrs") or {})
-        attrs["legacy_path"] = path
-        nodes.append(
-            {
-                "name": name,
-                "op": raw.get("op"),
-                "inputs": list(raw.get("inputs") or []),
-                "outputs": [output],
-                "attrs": attrs,
-            }
-        )
-        produced.append(output)
-
-    raw_outputs = _require_list(payload, "outputs", document)
-    outputs: list[str] = []
-    for item in raw_outputs:
-        if isinstance(item, int):
-            if item < 0 or item >= len(produced):
-                raise _format("v1 output index is out of range", document, "$.outputs")
-            outputs.append(produced[item])
-        else:
-            outputs.append(str(item))
-    return {
-        "version": 2,
-        "name": payload.get("name", "legacy-model"),
-        "inputs": inputs,
-        "nodes": nodes,
-        "outputs": outputs,
-        "metadata": {"upgraded_from": 1},
-    }
+    return migrate_v1(payload, document=document).payload
 
 
 def _require_list(payload: Mapping[str, Any], key: str, document: str) -> list[Any]:

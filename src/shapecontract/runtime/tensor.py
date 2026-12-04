@@ -8,6 +8,7 @@ from itertools import product
 from operator import mul
 from typing import Callable, Iterable, Iterator, Sequence
 
+from ..graph.axes import normalize_axis  # re-exported for executor/checker callers
 from ..graph.model import Layout
 
 
@@ -222,13 +223,6 @@ class Tensor:
             source[axis] = selected[index[axis]]
             values.append(self.at(source))
         return Tensor(output_shape, tuple(values), self.dtype, self.layout)
-
-
-def normalize_axis(axis: int, rank: int) -> int:
-    result = axis + rank if axis < 0 else axis
-    if result < 0 or result >= rank:
-        raise ValueError(f"axis {axis} outside rank {rank}")
-    return result
 
 
 def broadcast_shape(left: Sequence[int], right: Sequence[int]) -> tuple[int, ...]:

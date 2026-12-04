@@ -8,6 +8,7 @@ from typing import Mapping
 from ..constraints.expr import DimExpr, parse_dim, shape_product
 from ..constraints.system import ConstraintSystem
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
+from ..graph.axes import resolve_axis
 from ..graph.model import Layout, Model, Node, SourceRef
 
 
@@ -265,10 +266,9 @@ class InferenceEngine:
 
     @staticmethod
     def _axis(axis: int, rank: int) -> int:
-        normalized = axis + rank if axis < 0 else axis
-        if normalized < 0 or normalized >= rank:
-            raise ValueError(f"axis {axis} is outside rank {rank}")
-        return normalized
+        # Signed axes are resolved against the operator input rank only;
+        # migration deliberately leaves negative values untouched.
+        return resolve_axis(axis, rank)
 
     @staticmethod
     def _arity(node: Node, inputs: list[TensorInfo], expected: int) -> None:
