@@ -31,6 +31,18 @@ class Layout(str, Enum):
         return {Layout.NC: 2, Layout.NCHW: 4, Layout.NHWC: 4}.get(self)
 
 
+def reshape_inferred_symbol(node_name: str) -> str:
+    """Name of the solver symbol standing in for a reshape ``-1`` slot.
+
+    The inference engine introduces one internal symbol per reshape node
+    carrying a ``-1`` target entry.  Request domains only cover
+    author-facing symbols; runtime materialization derives the slot directly
+    from the binding and element count.
+    """
+
+    return f"_reshape_{node_name}"
+
+
 @dataclass(frozen=True, slots=True)
 class SourceRef:
     """A stable pointer into an imported document."""

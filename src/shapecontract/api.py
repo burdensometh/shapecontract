@@ -183,7 +183,13 @@ class ContractModel:
         *,
         hooks: FaultHooks | None = None,
     ) -> RunResult:
-        outputs = self._executor.execute(self.model, prepared.bound.inputs, hooks=hooks)
+        outputs = self._executor.execute(
+            self.model,
+            prepared.bound.inputs,
+            hooks=hooks,
+            shapes=prepared.bound.shapes,
+            bindings=prepared.bound.bindings,
+        )
         for name, tensor in outputs.items():
             expected = prepared.bound.shapes[name]
             if tensor.shape != expected:
@@ -208,7 +214,12 @@ class ContractModel:
     def verify(self, result: RunResult, inputs: Mapping[str, Tensor]) -> VerificationResult:
         """Compare a completed run with the independent small-array executor."""
 
-        return self._checker.compare(self.model, inputs, result.outputs)
+        return self._checker.compare(
+            self.model,
+            inputs,
+            result.outputs,
+            bindings=result.bindings,
+        )
 
     def _cache_key(self, bound: BoundRequest, budget_bytes: int | None) -> str:
         payload = {

@@ -7,6 +7,7 @@ from typing import Callable, Mapping
 
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
 from ..graph.model import Model, Node
+from .reshape import materialize_reshape_target
 from .tensor import Tensor, normalize_axis
 
 
@@ -40,14 +41,31 @@ class Executor:
         inputs: Mapping[str, Tensor],
         *,
         hooks: FaultHooks | None = None,
+        shapes: Mapping[str, tuple[int, ...]] | None = None,
+        bindings: Mapping[str, int] | None = None,
     ) -> dict[str, Tensor]:
+        """Execute the graph for one request.
+
+        ``shapes`` is the per-request concrete shape map produced by
+        :class:`~shapecontract.runtime.bindings.RequestBinder`; when supplied,
+        symbolic reshape targets are materialized from the current binding
+        instead of being re-parsed from the raw template.  ``bindings`` is
+        used as a fallback materialization context when ``shapes`` does not
+        carry a reshape output.
+        """
+
         hooks = hooks or FaultHooks()
         tensors = dict(inputs)
         hooks.fire("before_execute", tensors)
         for node in model.nodes:
             hooks.fire(f"before_node:{node.name}", tensors)
             try:
-                outputs = self._execute_node(node, [tensors[name] for name in node.inputs])
+                outputs = self._execute_node(
+                    node,
+                    [tensors[name] for name in node.inputs],
+                    shapes=shapes,
+                    bindings=bindings,
+                )
             except ContractError:
                 raise
             except Exception as exc:
@@ -68,7 +86,14 @@ class Executor:
         hooks.fire("after_execute", tensors)
         return {name: tensors[name] for name in model.outputs}
 
-    def _execute_node(self, node: Node, inputs: list[Tensor]) -> list[Tensor]:
+    def _execute_node(
+        self,
+        node: Node,
+        inputs: list[Tensor],
+        *,
+        shapes: Mapping[str, tuple[int, ...]] | None = None,
+        bindings: Mapping[str, int] | None = None,
+    ) -> list[Tensor]:
         if node.op == "identity":
             return [inputs[0]]
         if node.op == "add":
@@ -78,21 +103,7 @@ class Executor:
         if node.op == "matmul":
             return [inputs[0].matmul(inputs[1])]
         if node.op == "reshape":
-            target = list(node.attrs["shape"])
-            infer_at = [index for index, dim in enumerate(target) if dim == -1]
-            if infer_at:
-                known = 1
-                for dim in target:
-                    if isinstance(dim, int) and dim != -1:
-                        known *= dim
-                    elif not isinstance(dim, int):
-                        raise ValueError("runtime reshape target must be concrete")
-                if known == 0 or len(inputs[0].data) % known:
-                    raise ValueError("cannot infer reshape dimension")
-                target[infer_at[0]] = len(inputs[0].data) // known
-            if not all(isinstance(dim, int) for dim in target):
-                raise ValueError("runtime reshape target must be concrete")
-            return [inputs[0].reshape(target)]
+            return [self._execute_reshape(node, inputs[0], shapes, bindings)]
         if node.op == "transpose":
             raw = node.attrs.get("perm")
             if raw is None:
@@ -119,4 +130,25 @@ class Executor:
                 )
             ]
         raise ValueError(f"unsupported operator {node.op!r}")
+
+    @staticmethod
+    def _execute_reshape(
+        node: Node,
+        source: Tensor,
+        shapes: Mapping[str, tuple[int, ...]] | None,
+        bindings: Mapping[str, int] | None,
+    ) -> Tensor:
+        # Prefer the per-request concrete shape materialized by the binder
+        # and planned/checked against the shape contract.  It is already the
+        # authoritative result of the shared reshape materialization rule.
+        if shapes is not None and node.outputs and node.outputs[0] in shapes:
+            target = tuple(int(dim) for dim in shapes[node.outputs[0]])
+        else:
+            target = materialize_reshape_target(
+                node,
+                node.attrs.get("shape"),
+                source.shape,
+                bindings,
+            )
+        return source.reshape(target)
 

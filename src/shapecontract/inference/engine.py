@@ -8,7 +8,7 @@ from typing import Mapping
 from ..constraints.expr import DimExpr, parse_dim, shape_product
 from ..constraints.system import ConstraintSystem
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
-from ..graph.model import Layout, Model, Node, SourceRef
+from ..graph.model import Layout, Model, Node, SourceRef, reshape_inferred_symbol
 
 
 Shape = tuple[DimExpr, ...]
@@ -188,7 +188,7 @@ class InferenceEngine:
         known: list[DimExpr] = []
         for item in raw:
             if item == -1:
-                known.append(DimExpr.symbol(f"_reshape_{node.name}"))
+                known.append(DimExpr.symbol(reshape_inferred_symbol(node.name)))
             else:
                 known.append(parse_dim(item))
         system.add_equality(

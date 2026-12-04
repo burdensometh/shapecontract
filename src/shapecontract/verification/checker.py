@@ -8,6 +8,7 @@ from math import isclose
 from typing import Mapping, Sequence
 
 from ..graph.model import Model, Node
+from ..runtime.reshape import materialize_reshape_target
 from ..runtime.tensor import Tensor, broadcast_shape, normalize_axis
 
 
@@ -30,10 +31,20 @@ class VerificationResult:
 
 
 class DifferentialChecker:
-    def reference(self, model: Model, inputs: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    def reference(
+        self,
+        model: Model,
+        inputs: Mapping[str, Tensor],
+        *,
+        bindings: Mapping[str, int] | None = None,
+    ) -> dict[str, Tensor]:
         tensors = dict(inputs)
         for node in model.nodes:
-            values = self._node(node, [tensors[name] for name in node.inputs])
+            values = self._node(
+                node,
+                [tensors[name] for name in node.inputs],
+                bindings=bindings,
+            )
             tensors.update(zip(node.outputs, values))
         return {name: tensors[name] for name in model.outputs}
 
@@ -44,8 +55,9 @@ class DifferentialChecker:
         observed: Mapping[str, Tensor],
         *,
         tolerance: float = 1e-9,
+        bindings: Mapping[str, int] | None = None,
     ) -> VerificationResult:
-        reference = self.reference(model, inputs)
+        reference = self.reference(model, inputs, bindings=bindings)
         issues: list[VerificationIssue] = []
         for name in model.outputs:
             if name not in observed:
@@ -89,7 +101,13 @@ class DifferentialChecker:
             issues.append(VerificationIssue(name, "extra", "observed executor returned an undeclared output"))
         return VerificationResult(reference, tuple(issues))
 
-    def _node(self, node: Node, inputs: list[Tensor]) -> list[Tensor]:
+    def _node(
+        self,
+        node: Node,
+        inputs: list[Tensor],
+        *,
+        bindings: Mapping[str, int] | None = None,
+    ) -> list[Tensor]:
         if node.op == "identity":
             item = inputs[0]
             return [Tensor(item.shape, tuple(item.data), item.dtype, item.layout)]
@@ -98,7 +116,7 @@ class DifferentialChecker:
         if node.op == "matmul":
             return [self._matmul(inputs[0], inputs[1])]
         if node.op == "reshape":
-            return [self._reshape(inputs[0], node.attrs["shape"])]
+            return [self._reshape(inputs[0], node, bindings)]
         if node.op == "transpose":
             raw = node.attrs.get("perm")
             perm = list(reversed(range(len(inputs[0].shape)))) if raw is None else [normalize_axis(int(x), len(inputs[0].shape)) for x in raw]
@@ -137,16 +155,17 @@ class DifferentialChecker:
         return Tensor(shape, tuple(values), left.dtype)
 
     @staticmethod
-    def _reshape(source: Tensor, raw_shape: Sequence[object]) -> Tensor:
-        shape = list(raw_shape)
-        unknown = [index for index, item in enumerate(shape) if item == -1]
-        if unknown:
-            known = 1
-            for item in shape:
-                if item != -1:
-                    known *= int(item)
-            shape[unknown[0]] = len(source.data) // known
-        concrete = tuple(int(item) for item in shape)
+    def _reshape(source: Tensor, node: Node, bindings: Mapping[str, int] | None) -> Tensor:
+        # The independent executor still recomputes the numeric rearrangement
+        # itself, but target materialization shares the one shape-contract
+        # rule with binding/planning/main execution so symbolic templates and
+        # -1 slots are resolved per request instead of crashing on strings.
+        concrete = materialize_reshape_target(
+            node,
+            node.attrs.get("shape"),
+            source.shape,
+            bindings,
+        )
         return Tensor(concrete, tuple(source.data), source.dtype)
 
     @staticmethod

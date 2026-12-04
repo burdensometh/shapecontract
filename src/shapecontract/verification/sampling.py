@@ -12,6 +12,7 @@ from ..diagnostics.errors import ContractError
 from ..graph.model import Layout, Model, TensorSpec
 from ..inference.engine import InferenceResult
 from ..runtime.bindings import RequestBinder
+from ..runtime.reshape import internal_reshape_symbols
 from ..runtime.tensor import Tensor, element_count
 from .checker import DifferentialChecker
 
@@ -56,7 +57,11 @@ class DomainSampler:
             name: _domain_values(domain)
             for name, domain in sorted(domains.items())
         }
-        missing = inference.constraints.all_symbols() - self.domains.keys()
+        # Reshape -1 slots are internal solver symbols derived per request by
+        # the element-count materialization rule; they are not author-facing
+        # domain variables and must not be required from the caller.
+        internal = internal_reshape_symbols(model)
+        missing = inference.constraints.all_symbols() - self.domains.keys() - internal
         if missing:
             raise ValueError(f"sampler domains omit symbols: {', '.join(sorted(missing))}")
         extra = self.domains.keys() - inference.constraints.all_symbols()
@@ -134,6 +139,7 @@ class SamplingVerifier:
                 self.model.model,
                 case_inputs,
                 result.outputs,
+                bindings=solved.bindings,
             )
             if comparison.ok:
                 accepted += 1

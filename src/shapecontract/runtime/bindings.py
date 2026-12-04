@@ -8,6 +8,7 @@ from typing import Mapping
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
 from ..graph.model import Layout, Model
 from ..inference.engine import InferenceResult
+from .reshape import materialize_reshape_nodes
 from .tensor import Tensor
 
 
@@ -79,7 +80,26 @@ class RequestBinder:
                 request_facts.append(fact)
                 system.add_equality(expression, concrete, fact)
 
+        # First solve pass: hard contradictions (inconsistent request axes,
+        # range violations, broadcast failures) raise SC2001 here exactly as
+        # before.  The result may still leave synthetic reshape slots
+        # unresolved; those are materialized explicitly below so that a
+        # non-integral -1 or a symbol conflict is rejected by the shape
+        # contract (SC2001) instead of surfacing as a vague unresolved symbol.
+        solved = system.solve({})
+
+        # Per-request materialization of symbolic reshape templates.  This is
+        # the pre-planning gate: every reshape target is frozen to the concrete
+        # shape for THIS binding, and divisibility/conflict failures raise
+        # before the memory planner or cache commit are touched.
+        reshape_shapes = materialize_reshape_nodes(model, inference, inputs, solved.bindings)
+
         solved = system.validate_complete({})
         shapes = inference.concrete_shapes(solved.bindings)
+        # The contract materializer is the authoritative per-request target
+        # for reshape outputs; it agrees with the solver-derived shape for
+        # every accepted request and keeps all later stages on one rule.
+        for output_name, target in reshape_shapes.items():
+            shapes[output_name] = target
         return BoundRequest(dict(inputs), solved.bindings, shapes, tuple(request_facts))
 
