@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
@@ -86,38 +87,64 @@ class ConstraintSystem:
                     [Fact(f"binding:{key}", f"request binds {key}={value}", owner="request")],
                 )
 
-        changed = True
-        rounds = 0
-        max_rounds = max(4, len(self.equalities) * 2 + len(bindings) + 1)
-        while changed and rounds < max_rounds:
-            changed = False
-            rounds += 1
-            for equality in self.equalities:
-                left = equality.left.evaluate(bindings)
-                right = equality.right.evaluate(bindings)
-                if left is not None and right is not None:
-                    if left != right:
-                        raise self._contradiction(
-                            f"equality {equality.left} = {equality.right} evaluates to {left} != {right}",
-                            self._causes(equality, reasons),
-                        )
-                    continue
-                candidate = self._single_unknown(equality.left, right, bindings)
-                if candidate is None:
-                    candidate = self._single_unknown(equality.right, left, bindings)
-                if candidate is not None:
-                    symbol, value = candidate
-                    if symbol in bindings and bindings[symbol] != value:
-                        raise self._contradiction(
-                            f"symbol {symbol} requires both {bindings[symbol]} and {value}",
-                            self._causes(equality, reasons),
-                        )
-                    if symbol not in bindings:
-                        bindings[symbol] = value
-                        reasons[symbol] = [equality.fact]
-                        changed = True
+        # Incremental propagation.  A worklist holds equalities that may now
+        # derive a new binding; an equality is queued only when one of the
+        # symbols it mentions becomes known.  Each equality is therefore
+        # revisited once per newly bound symbol it touches, so a linear chain of
+        # ``n`` equalities over ``n`` symbols needs ``O(n)`` visits instead of the
+        # former full O(n^2) fixed-point sweep.
+        #
+        # Equalities are ordered by their canonical textual form, not by the
+        # order facts were appended.  Propagation therefore visits them in the
+        # same order for every equivalent system, which keeps the derived
+        # bindings and the reported conflict stable when an author reorders
+        # facts.
+        ordered = self._canonical_equalities()
+        watchers = self._symbol_watchers(ordered)
 
-        for item in self.ranges:
+        pending: list[int] = list(range(len(ordered)))
+        heapq.heapify(pending)
+        queued: set[int] = set(pending)
+
+        def wake(position: int) -> None:
+            if position not in queued:
+                queued.add(position)
+                heapq.heappush(pending, position)
+
+        for symbol in bindings:
+            for position in watchers.get(symbol, ()):  # pragma: no branch - loop over tuple
+                wake(position)
+
+        while pending:
+            position = heapq.heappop(pending)
+            queued.discard(position)
+            equality = ordered[position]
+            left = equality.left.evaluate(bindings)
+            right = equality.right.evaluate(bindings)
+            if left is not None and right is not None:
+                if left != right:
+                    raise self._contradiction(
+                        f"equality {equality.left} = {equality.right} evaluates to {left} != {right}",
+                        self._causes(equality, reasons),
+                    )
+                continue
+            candidate = self._single_unknown(equality.left, right, bindings)
+            if candidate is None:
+                candidate = self._single_unknown(equality.right, left, bindings)
+            if candidate is not None:
+                symbol, value = candidate
+                if symbol in bindings and bindings[symbol] != value:
+                    raise self._contradiction(
+                        f"symbol {symbol} requires both {bindings[symbol]} and {value}",
+                        self._causes(equality, reasons),
+                    )
+                if symbol not in bindings:
+                    bindings[symbol] = value
+                    reasons[symbol] = [equality.fact]
+                    for other in watchers.get(symbol, ()):  # pragma: no branch - loop over tuple
+                        wake(other)
+
+        for item in self._canonical_ranges():
             value = item.expression.evaluate(bindings)
             if value is None:
                 continue
@@ -128,7 +155,7 @@ class ConstraintSystem:
                     [item.fact, *self._reasons_for(item.expression, reasons)],
                 )
 
-        for item in self.broadcasts:
+        for item in self._canonical_broadcasts():
             left = item.left.evaluate(bindings)
             right = item.right.evaluate(bindings)
             if left is None or right is None:
@@ -144,6 +171,30 @@ class ConstraintSystem:
         for items in reasons.values():
             facts.extend(items)
         return SolveResult(dict(sorted(bindings.items())), frozenset(unresolved), tuple(_unique(facts)))
+
+    def _canonical_equalities(self) -> list[Equality]:
+        """Return equalities in a fact-order-independent canonical order."""
+
+        return sorted(self.equalities, key=_equality_key)
+
+    def _canonical_ranges(self) -> list[Range]:
+        return sorted(self.ranges, key=_range_key)
+
+    def _canonical_broadcasts(self) -> list[Broadcast]:
+        return sorted(self.broadcasts, key=_broadcast_key)
+
+    def _symbol_watchers(self, ordered: Iterable[Equality]) -> dict[str, tuple[int, ...]]:
+        """Map each symbol to the positions of equalities that mention it.
+
+        Positions index ``ordered`` (the canonical order used by :meth:`solve`),
+        so waking a watcher never depends on insertion order.
+        """
+
+        watchers: dict[str, list[int]] = {}
+        for position, equality in enumerate(ordered):
+            for symbol in equality.left.symbols() | equality.right.symbols():
+                watchers.setdefault(symbol, []).append(position)
+        return {symbol: tuple(positions) for symbol, positions in watchers.items()}
 
     def validate_complete(self, bindings: Mapping[str, int]) -> SolveResult:
         result = self.solve(bindings)
@@ -165,10 +216,10 @@ class ConstraintSystem:
     ) -> tuple[str, int] | None:
         if known_value is None:
             return None
-        missing = expression.symbols() - bindings.keys()
+        missing = [name for name in expression.symbols() if name not in bindings]
         if len(missing) != 1:
             return None
-        symbol = next(iter(missing))
+        symbol = missing[0]
         if expression.op == "symbol":
             return symbol, known_value
         if expression.op == "product":
@@ -235,6 +286,18 @@ def _broadcastable(left: int, right: int) -> bool:
     if right == 0:
         return left in {0, 1}
     return False
+
+
+def _equality_key(item: Equality) -> tuple[str, str, str]:
+    return (str(item.left), str(item.right), item.fact.fact_id)
+
+
+def _range_key(item: Range) -> tuple[str, int, int, str]:
+    return (str(item.expression), item.lower, item.upper if item.upper is not None else -1, item.fact.fact_id)
+
+
+def _broadcast_key(item: Broadcast) -> tuple[str, str, str]:
+    return (str(item.left), str(item.right), item.fact.fact_id)
 
 
 def _unique(facts: Iterable[Fact]) -> tuple[Fact, ...]:
