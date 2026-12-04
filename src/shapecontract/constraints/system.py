@@ -7,6 +7,7 @@ from typing import Iterable, Mapping
 
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
 from .expr import DimExpr, as_expr
+from .responsibility import ResponsibilityLayer
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,29 +78,35 @@ class ConstraintSystem:
         return frozenset(result)
 
     def solve(self, initial: Mapping[str, int] | None = None) -> SolveResult:
+        layer = self._new_layer(initial)
         bindings = {str(key): int(value) for key, value in (initial or {}).items()}
-        reasons: dict[str, list[Fact]] = {key: [] for key in bindings}
         for key, value in bindings.items():
             if value < 0:
-                raise self._contradiction(
+                # The request binding fact already lives in the layer.
+                raise layer.contradiction(
                     f"symbol {key} has negative value {value}",
-                    [Fact(f"binding:{key}", f"request binds {key}={value}", owner="request")],
+                    [layer.resolve(layer.request_binding_fact_id(key))],
                 )
+
+        # Identity-sorted iteration makes the first-writer-wins derivation in
+        # the responsibility layer independent of constraint insertion order.
+        ordered_equalities = _sorted_equalities(self.equalities)
 
         changed = True
         rounds = 0
-        max_rounds = max(4, len(self.equalities) * 2 + len(bindings) + 1)
+        max_rounds = max(4, len(ordered_equalities) * 2 + len(bindings) + 1)
         while changed and rounds < max_rounds:
             changed = False
             rounds += 1
-            for equality in self.equalities:
+            for equality in ordered_equalities:
                 left = equality.left.evaluate(bindings)
                 right = equality.right.evaluate(bindings)
                 if left is not None and right is not None:
                     if left != right:
-                        raise self._contradiction(
+                        raise layer.contradiction(
                             f"equality {equality.left} = {equality.right} evaluates to {left} != {right}",
-                            self._causes(equality, reasons),
+                            [equality.fact],
+                            equality.left.symbols() | equality.right.symbols(),
                         )
                     continue
                 candidate = self._single_unknown(equality.left, right, bindings)
@@ -108,13 +115,18 @@ class ConstraintSystem:
                 if candidate is not None:
                     symbol, value = candidate
                     if symbol in bindings and bindings[symbol] != value:
-                        raise self._contradiction(
+                        raise layer.contradiction(
                             f"symbol {symbol} requires both {bindings[symbol]} and {value}",
-                            self._causes(equality, reasons),
+                            [equality.fact],
+                            equality.left.symbols() | equality.right.symbols(),
                         )
                     if symbol not in bindings:
                         bindings[symbol] = value
-                        reasons[symbol] = [equality.fact]
+                        layer.derive(
+                            symbol,
+                            equality.fact,
+                            layer.support_for(equality.left.symbols() | equality.right.symbols()),
+                        )
                         changed = True
 
         for item in self.ranges:
@@ -123,9 +135,10 @@ class ConstraintSystem:
                 continue
             if value < item.lower or (item.upper is not None and value > item.upper):
                 limit = f"[{item.lower}, {item.upper if item.upper is not None else 'inf'}]"
-                raise self._contradiction(
+                raise layer.contradiction(
                     f"{item.expression}={value} falls outside {limit}",
-                    [item.fact, *self._reasons_for(item.expression, reasons)],
+                    [item.fact],
+                    item.expression.symbols(),
                 )
 
         for item in self.broadcasts:
@@ -134,16 +147,14 @@ class ConstraintSystem:
             if left is None or right is None:
                 continue
             if not _broadcastable(left, right):
-                raise self._contradiction(
+                raise layer.contradiction(
                     f"dimensions {left} and {right} cannot broadcast",
-                    [item.fact, *self._reasons_for(item.left, reasons), *self._reasons_for(item.right, reasons)],
+                    [item.fact],
+                    item.left.symbols() | item.right.symbols(),
                 )
 
         unresolved = self.all_symbols() - bindings.keys()
-        facts: list[Fact] = []
-        for items in reasons.values():
-            facts.extend(items)
-        return SolveResult(dict(sorted(bindings.items())), frozenset(unresolved), tuple(_unique(facts)))
+        return SolveResult(dict(sorted(bindings.items())), frozenset(unresolved), layer.used_facts())
 
     def validate_complete(self, bindings: Mapping[str, int]) -> SolveResult:
         result = self.solve(bindings)
@@ -156,6 +167,18 @@ class ConstraintSystem:
                 details={"symbols": sorted(result.unresolved)},
             )
         return result
+
+    def _new_layer(self, initial: Mapping[str, int] | None) -> ResponsibilityLayer:
+        layer = ResponsibilityLayer()
+        for item in self.equalities:
+            layer.register(item.fact)
+        for item in self.ranges:
+            layer.register(item.fact)
+        for item in self.broadcasts:
+            layer.register(item.fact)
+        for key, value in (initial or {}).items():
+            layer.request_binding_fact(str(key), int(value))
+        return layer
 
     @staticmethod
     def _single_unknown(
@@ -199,28 +222,16 @@ class ConstraintSystem:
                 return symbol, known_value - known_sum
         return None
 
-    @staticmethod
-    def _reasons_for(expression: DimExpr, reasons: Mapping[str, list[Fact]]) -> list[Fact]:
-        result: list[Fact] = []
-        for symbol in expression.symbols():
-            result.extend(reasons.get(symbol, []))
-        return result
 
-    def _causes(self, equality: Equality, reasons: Mapping[str, list[Fact]]) -> list[Fact]:
-        return [
-            equality.fact,
-            *self._reasons_for(equality.left, reasons),
-            *self._reasons_for(equality.right, reasons),
-        ]
+def _sorted_equalities(equalities: Iterable[Equality]) -> tuple[Equality, ...]:
+    """Deterministic propagation order keyed by fact identity.
 
-    @staticmethod
-    def _contradiction(message: str, facts: Iterable[Fact]) -> ContractError:
-        return ContractError(
-            ErrorCode.SHAPE_CONTRADICTION,
-            message,
-            stage="bind",
-            facts=_unique(facts),
-        )
+    Ties on identity (the same fact backs several equalities, e.g. one node
+    fact used across axes) break on the expression text so the order stays
+    fully deterministic.
+    """
+
+    return tuple(sorted(equalities, key=lambda item: (item.fact.fact_id, str(item.left), str(item.right))))
 
 
 def _broadcastable(left: int, right: int) -> bool:
@@ -235,11 +246,3 @@ def _broadcastable(left: int, right: int) -> bool:
     if right == 0:
         return left in {0, 1}
     return False
-
-
-def _unique(facts: Iterable[Fact]) -> tuple[Fact, ...]:
-    by_id: dict[str, Fact] = {}
-    for fact in facts:
-        by_id.setdefault(fact.fact_id, fact)
-    return tuple(by_id[key] for key in sorted(by_id))
-

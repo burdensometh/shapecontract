@@ -1,4 +1,12 @@
-"""Constraint introspection and deletion-based contradiction reduction."""
+"""Constraint introspection and single-pass contradiction analysis.
+
+Conflict reduction used to re-solve the system repeatedly with facts deleted,
+which selected reasons independently from the solver's hot path and could not
+represent request bindings supplied through ``initial``.  The solver now
+records every derivation in its :mod:`responsibility` layer, so the minimal
+reason set is computed once during the failing propagation and this module is
+a thin adapter over that single verdict — the two paths can no longer drift.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +14,8 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping
 
 from ..diagnostics.errors import ContractError, Fact
-from .system import Broadcast, ConstraintSystem, Equality, Range, SolveResult
+from .responsibility import unique_facts
+from .system import ConstraintSystem, SolveResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,38 +48,25 @@ def reduced_conflict(
     system: ConstraintSystem,
     initial: Mapping[str, int] | None = None,
 ) -> ConflictCore | None:
-    """Return an inclusion-minimal set of constraint facts that still fails.
+    """Return the minimal set of facts responsible for a contradiction.
 
-    This is intentionally deletion based rather than solver-specific.  It is
-    suitable for the small product graphs and keeps diagnostics stable when
-    propagation order changes.  Request bindings supplied through ``initial``
-    remain fixed and are represented by the resulting error facts.
+    The reason set is produced by the solver's responsibility layer during the
+    single propagation run: it is the support closure of the failing
+    constraint, keyed and sorted by fact identity, so it does not depend on
+    the order constraints were added.  Request bindings supplied through
+    ``initial`` participate as ``request:binding:*`` facts and therefore appear
+    in the core whenever they contribute to the conflict.
+
+    No additional solver runs are performed — a feasible system costs exactly
+    one solve, the same one a caller would have run anyway.  ``checks`` stays
+    available for diagnostics and is always ``1`` when a conflict is reported.
     """
 
     try:
         system.solve(initial)
-        return None
-    except ContractError as first:
-        message = first.message
-
-    fact_ids = [record.fact.fact_id for record in describe(system)]
-    active = list(dict.fromkeys(fact_ids))
-    checks = 1
-    index = 0
-    while index < len(active):
-        candidate = active[:index] + active[index + 1 :]
-        subset = select_facts(system, candidate)
-        checks += 1
-        try:
-            subset.solve(initial)
-        except ContractError as error:
-            active = candidate
-            message = error.message
-            continue
-        index += 1
-
-    facts = _facts_by_id(system)
-    return ConflictCore(tuple(facts[fact_id] for fact_id in active), message, checks)
+    except ContractError as error:
+        return ConflictCore(unique_facts(error.facts), error.message, 1)
+    return None
 
 
 def select_facts(system: ConstraintSystem, fact_ids: Iterable[str]) -> ConstraintSystem:
@@ -104,11 +100,3 @@ def verify_solution(system: ConstraintSystem, result: SolveResult) -> tuple[str,
         if not (left == right or left == 1 or right == 1 or (left == 0 and right in {0, 1}) or (right == 0 and left in {0, 1})):
             errors.append(f"{item.fact.fact_id}: {left} and {right} cannot broadcast")
     return tuple(errors)
-
-
-def _facts_by_id(system: ConstraintSystem) -> dict[str, Fact]:
-    result: dict[str, Fact] = {}
-    for record in describe(system):
-        result.setdefault(record.fact.fact_id, record.fact)
-    return result
-

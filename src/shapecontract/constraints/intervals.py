@@ -8,6 +8,7 @@ from typing import Iterable, Mapping
 
 from ..diagnostics.errors import Fact
 from .expr import DimExpr
+from .responsibility import unique_facts
 from .system import ConstraintSystem
 
 
@@ -102,7 +103,7 @@ class IntervalAnalyzer:
                 return IntervalConflict(
                     symbol,
                     f"symbol {symbol} has disjoint intervals {current} and {interval}",
-                    tuple(_unique([*reasons.get(symbol, []), fact])),
+                    tuple(unique_facts([*reasons.get(symbol, []), fact])),
                 )
             if combined != current or symbol not in intervals:
                 intervals[symbol] = combined
@@ -133,7 +134,7 @@ class IntervalAnalyzer:
                     conflict = IntervalConflict(
                         None,
                         f"equality {equality.left} = {equality.right} has disjoint ranges {left} and {right}",
-                        tuple(_unique(facts)),
+                        tuple(unique_facts(facts)),
                     )
                     return IntervalResult(intervals, conflict, rounds, tuple(sorted(changed_symbols)))
                 conflict = self._push(equality.left, intersection, equality.fact, intervals, narrow)
@@ -156,7 +157,7 @@ class IntervalAnalyzer:
                     IntervalConflict(
                         None,
                         f"ranges {left} and {right} contain no broadcast-compatible pair",
-                        tuple(_unique(facts)),
+                        tuple(unique_facts(facts)),
                     ),
                     rounds,
                     tuple(sorted(changed_symbols)),
@@ -269,11 +270,4 @@ def _broadcast_intervals_disjoint(left: Interval, right: Interval) -> bool:
         return False
     intersection = left.intersect(right)
     return intersection is None
-
-
-def _unique(facts: Iterable[Fact]) -> tuple[Fact, ...]:
-    result: dict[str, Fact] = {}
-    for fact in facts:
-        result.setdefault(fact.fact_id, fact)
-    return tuple(result[key] for key in sorted(result))
 
