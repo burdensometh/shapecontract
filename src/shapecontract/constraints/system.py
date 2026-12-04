@@ -19,13 +19,22 @@ class Equality:
 @dataclass(frozen=True, slots=True)
 class Range:
     expression: DimExpr
-    lower: int
-    upper: int | None
+    lower: DimExpr
+    upper: DimExpr | None
     fact: Fact
 
 
 @dataclass(frozen=True, slots=True)
 class Broadcast:
+    left: DimExpr
+    right: DimExpr
+    fact: Fact
+
+
+@dataclass(frozen=True, slots=True)
+class Multiple:
+    """``left`` must be an integer multiple of ``right``."""
+
     left: DimExpr
     right: DimExpr
     fact: Fact
@@ -43,9 +52,15 @@ class ConstraintSystem:
     equalities: list[Equality] = field(default_factory=list)
     ranges: list[Range] = field(default_factory=list)
     broadcasts: list[Broadcast] = field(default_factory=list)
+    multiples: list[Multiple] = field(default_factory=list)
 
     def clone(self) -> "ConstraintSystem":
-        return ConstraintSystem(list(self.equalities), list(self.ranges), list(self.broadcasts))
+        return ConstraintSystem(
+            list(self.equalities),
+            list(self.ranges),
+            list(self.broadcasts),
+            list(self.multiples),
+        )
 
     def add_equality(self, left: object, right: object, fact: Fact) -> None:
         self.equalities.append(Equality(as_expr(left), as_expr(right), fact))
@@ -53,16 +68,24 @@ class ConstraintSystem:
     def add_range(
         self,
         expression: object,
-        lower: int,
-        upper: int | None,
+        lower: object,
+        upper: object | None,
         fact: Fact,
     ) -> None:
-        if lower < 0 or (upper is not None and upper < lower):
-            raise ValueError("invalid dimension range")
-        self.ranges.append(Range(as_expr(expression), lower, upper, fact))
+        lower_expr = as_expr(lower)
+        upper_expr = None if upper is None else as_expr(upper)
+        if lower_expr.op == "const":
+            if int(lower_expr.value) < 0:
+                raise ValueError("invalid dimension range")
+            if upper_expr is not None and upper_expr.op == "const" and int(upper_expr.value) < int(lower_expr.value):
+                raise ValueError("invalid dimension range")
+        self.ranges.append(Range(as_expr(expression), lower_expr, upper_expr, fact))
 
     def add_broadcast(self, left: object, right: object, fact: Fact) -> None:
         self.broadcasts.append(Broadcast(as_expr(left), as_expr(right), fact))
+
+    def add_multiple(self, left: object, right: object, fact: Fact) -> None:
+        self.multiples.append(Multiple(as_expr(left), as_expr(right), fact))
 
     def all_symbols(self) -> frozenset[str]:
         result: set[str] = set()
@@ -71,7 +94,13 @@ class ConstraintSystem:
             result.update(item.right.symbols())
         for item in self.ranges:
             result.update(item.expression.symbols())
+            result.update(item.lower.symbols())
+            if item.upper is not None:
+                result.update(item.upper.symbols())
         for item in self.broadcasts:
+            result.update(item.left.symbols())
+            result.update(item.right.symbols())
+        for item in self.multiples:
             result.update(item.left.symbols())
             result.update(item.right.symbols())
         return frozenset(result)
@@ -119,13 +148,22 @@ class ConstraintSystem:
 
         for item in self.ranges:
             value = item.expression.evaluate(bindings)
-            if value is None:
+            lower = item.lower.evaluate(bindings)
+            upper = None if item.upper is None else item.upper.evaluate(bindings)
+            if value is None or lower is None:
                 continue
-            if value < item.lower or (item.upper is not None and value > item.upper):
-                limit = f"[{item.lower}, {item.upper if item.upper is not None else 'inf'}]"
+            if item.upper is not None and upper is None:
+                continue
+            if value < lower or (upper is not None and value > upper):
+                limit = f"[{lower}, {upper if upper is not None else 'inf'}]"
                 raise self._contradiction(
                     f"{item.expression}={value} falls outside {limit}",
-                    [item.fact, *self._reasons_for(item.expression, reasons)],
+                    [
+                        item.fact,
+                        *self._reasons_for(item.expression, reasons),
+                        *self._reasons_for(item.lower, reasons),
+                        *([] if item.upper is None else self._reasons_for(item.upper, reasons)),
+                    ],
                 )
 
         for item in self.broadcasts:
@@ -136,6 +174,21 @@ class ConstraintSystem:
             if not _broadcastable(left, right):
                 raise self._contradiction(
                     f"dimensions {left} and {right} cannot broadcast",
+                    [item.fact, *self._reasons_for(item.left, reasons), *self._reasons_for(item.right, reasons)],
+                )
+
+        for item in self.multiples:
+            left = item.left.evaluate(bindings)
+            right = item.right.evaluate(bindings)
+            if left is None or right is None:
+                continue
+            if right == 0:
+                ok = left == 0
+            else:
+                ok = left % right == 0
+            if not ok:
+                raise self._contradiction(
+                    f"{item.left}={left} is not a multiple of {item.right}={right}",
                     [item.fact, *self._reasons_for(item.left, reasons), *self._reasons_for(item.right, reasons)],
                 )
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..constraints.expr import DimExpr
-from .model import Model, Node, TensorSpec
+from .model import AxisRef, Model, Node, TensorSpec
 
 
 def model_to_dict(model: Model, *, include_sources: bool = False) -> dict[str, Any]:
@@ -20,6 +20,8 @@ def model_to_dict(model: Model, *, include_sources: bool = False) -> dict[str, A
         "outputs": list(model.outputs),
         "metadata": _json_value(model.metadata),
     }
+    if model.relations:
+        payload["relations"] = [_relation_to_dict(item, include_sources=include_sources) for item in model.relations]
     return payload
 
 
@@ -69,6 +71,29 @@ def _node_to_dict(node: Node, *, include_sources: bool) -> dict[str, Any]:
     if include_sources and node.source is not None:
         result["source"] = node.source.render()
     return result
+
+
+def _relation_to_dict(relation, *, include_sources: bool) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": relation.relation_id,
+        "kind": relation.kind,
+        "left": _operand_to_json(relation.left),
+    }
+    if relation.right is not None:
+        result["right"] = _operand_to_json(relation.right)
+    if relation.lower is not None:
+        result["lower"] = _operand_to_json(relation.lower)
+    if relation.upper is not None:
+        result["upper"] = _operand_to_json(relation.upper)
+    if include_sources and relation.source is not None:
+        result["source"] = relation.source.render()
+    return result
+
+
+def _operand_to_json(value: object) -> object:
+    if isinstance(value, AxisRef):
+        return {"input": value.tensor, "axis": value.axis}
+    return _dim_to_json(value)
 
 
 def _dim_to_json(value: object) -> object:

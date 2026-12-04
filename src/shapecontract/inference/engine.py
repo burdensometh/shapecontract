@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from ..constraints.expr import DimExpr, parse_dim, shape_product
+from ..constraints.relations import Relation, resolve_relation
 from ..constraints.system import ConstraintSystem
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
 from ..graph.model import Layout, Model, Node, SourceRef
@@ -27,6 +28,11 @@ class InferenceResult:
     tensors: Mapping[str, TensorInfo]
     constraints: ConstraintSystem
     node_order: tuple[str, ...]
+    relations: tuple[Relation, ...] = ()
+
+    @property
+    def relations_by_id(self) -> Mapping[str, Relation]:
+        return {relation.relation_id: relation for relation in self.relations}
 
     def concrete_shape(self, name: str, bindings: Mapping[str, int]) -> tuple[int, ...]:
         info = self.tensors[name]
@@ -51,8 +57,10 @@ class InferenceEngine:
     def infer(self, model: Model) -> InferenceResult:
         system = ConstraintSystem()
         tensors: dict[str, TensorInfo] = {}
+        input_shapes: dict[str, Shape] = {}
         for spec in model.inputs:
             shape = tuple(parse_dim(item) for item in spec.shape)
+            input_shapes[spec.name] = shape
             tensors[spec.name] = TensorInfo(shape, spec.dtype, spec.layout, "<input>")
             for symbol, upper in spec.upper_bounds.items():
                 system.add_range(
@@ -66,6 +74,8 @@ class InferenceEngine:
                         owner=spec.name,
                     ),
                 )
+
+        relations = self._compile_relations(model, input_shapes, system)
 
         order: list[str] = []
         for node in model.nodes:
@@ -91,7 +101,36 @@ class InferenceEngine:
             for name, info in zip(node.outputs, outputs):
                 tensors[name] = TensorInfo(info.shape, info.dtype, info.layout, node.name)
             order.append(node.name)
-        return InferenceResult(tensors, system, tuple(order))
+        return InferenceResult(tensors, system, tuple(order), relations)
+
+    def _compile_relations(
+        self,
+        model: Model,
+        input_shapes: Mapping[str, Shape],
+        system: ConstraintSystem,
+    ) -> tuple[Relation, ...]:
+        if not model.relations:
+            return ()
+        resolved: list[Relation] = []
+        for declared in model.relations:
+            try:
+                relation = resolve_relation(declared, input_shapes)
+            except ValueError as exc:
+                fact = Fact(
+                    f"relation:{declared.relation_id}",
+                    str(exc),
+                    source=declared.source,
+                    owner=declared.relation_id,
+                )
+                raise ContractError(
+                    ErrorCode.GRAPH_INVALID,
+                    f"cannot compile relation {declared.relation_id!r}: {exc}",
+                    stage="infer",
+                    facts=(fact,),
+                ) from exc
+            relation.compile(system)
+            resolved.append(relation)
+        return tuple(resolved)
 
     def _infer_node(
         self,

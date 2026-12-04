@@ -85,8 +85,37 @@ def diff_models(before: Model, after: Model) -> ModelDiff:
                 True,
             )
         )
+    _diff_relations(before.relations, after.relations, changes)
     changes.sort(key=lambda item: (item.owner, item.kind.value, item.field))
     return ModelDiff(tuple(changes))
+
+
+def _diff_relations(before, after, changes: list[ModelChange]) -> None:
+    before_map = {item.relation_id: item for item in before}
+    after_map = {item.relation_id: item for item in after}
+    for relation_id in sorted(before_map.keys() - after_map.keys()):
+        changes.append(
+            ModelChange(ChangeKind.REMOVED, f"relation:{relation_id}", "self", relation_id, None, True)
+        )
+    for relation_id in sorted(after_map.keys() - before_map.keys()):
+        changes.append(
+            ModelChange(ChangeKind.ADDED, f"relation:{relation_id}", "self", None, relation_id, True)
+        )
+    for relation_id in sorted(before_map.keys() & after_map.keys()):
+        first, second = before_map[relation_id], after_map[relation_id]
+        left, right = first.to_dict(), second.to_dict()
+        for field in sorted(set(left) | set(right)):
+            if left.get(field) != right.get(field):
+                changes.append(
+                    ModelChange(
+                        ChangeKind.CONTRACT,
+                        f"relation:{relation_id}",
+                        field,
+                        left.get(field),
+                        right.get(field),
+                        True,
+                    )
+                )
 
 
 def _diff_named(before, after, prefix, changes, comparer) -> None:

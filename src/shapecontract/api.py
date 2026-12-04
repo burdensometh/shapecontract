@@ -143,6 +143,7 @@ class ContractModel:
                 for name in self.model.outputs
             ],
             "nodes": len(self.model.nodes),
+            "relations": [relation.to_dict() for relation in self.model.relations],
             "symbols": sorted(self.inference.constraints.all_symbols()),
             "audit": {
                 "ok": self._audit.ok,
@@ -244,6 +245,7 @@ def _model_identity(model: Model) -> str:
             for node in model.nodes
         ],
         "outputs": list(model.outputs),
+        "relations": [relation.to_dict() for relation in model.relations],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 

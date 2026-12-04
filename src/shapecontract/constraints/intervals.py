@@ -111,8 +111,17 @@ class IntervalAnalyzer:
             return None
 
         for item in system.ranges:
-            if item.expression.op == "symbol":
-                conflict = narrow(str(item.expression.value), Interval(item.lower, item.upper), item.fact)
+            if item.expression.op == "symbol" and item.lower.op == "const" and (
+                item.upper is None or item.upper.op == "const"
+            ):
+                conflict = narrow(
+                    str(item.expression.value),
+                    Interval(
+                        int(item.lower.value),
+                        None if item.upper is None else int(item.upper.value),
+                    ),
+                    item.fact,
+                )
                 if conflict:
                     return IntervalResult(intervals, conflict, 0, tuple(sorted(changed_symbols)))
 
@@ -161,6 +170,24 @@ class IntervalAnalyzer:
                     rounds,
                     tuple(sorted(changed_symbols)),
                 )
+        for item in system.multiples:
+            left = evaluate_interval(item.left, intervals)
+            right = evaluate_interval(item.right, intervals)
+            if right.exact_value is not None and right.exact_value not in {0, 1}:
+                if left.exact_value is not None and left.exact_value % right.exact_value != 0:
+                    facts = [item.fact]
+                    for symbol in item.left.symbols() | item.right.symbols():
+                        facts.extend(reasons.get(symbol, []))
+                    return IntervalResult(
+                        intervals,
+                        IntervalConflict(
+                            None,
+                            f"{left.exact_value} is not a multiple of {right.exact_value}",
+                            tuple(_unique(facts)),
+                        ),
+                        rounds,
+                        tuple(sorted(changed_symbols)),
+                    )
         return IntervalResult(dict(sorted(intervals.items())), None, rounds, tuple(sorted(changed_symbols)))
 
     def _push(

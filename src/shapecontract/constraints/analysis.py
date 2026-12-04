@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Iterable, Mapping
 
 from ..diagnostics.errors import ContractError, Fact
-from .system import Broadcast, ConstraintSystem, Equality, Range, SolveResult
+from .system import Broadcast, ConstraintSystem, Equality, Multiple, Range, SolveResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +32,8 @@ def describe(system: ConstraintSystem) -> tuple[ConstraintRecord, ...]:
         records.append(ConstraintRecord("range", item.fact, f"{item.lower} <= {item.expression} <= {upper}"))
     for item in system.broadcasts:
         records.append(ConstraintRecord("broadcast", item.fact, f"broadcast({item.left}, {item.right})"))
+    for item in system.multiples:
+        records.append(ConstraintRecord("multiple", item.fact, f"multiple({item.left}, {item.right})"))
     return tuple(sorted(records, key=lambda item: (item.fact.fact_id, item.kind, item.expression)))
 
 
@@ -79,6 +81,7 @@ def select_facts(system: ConstraintSystem, fact_ids: Iterable[str]) -> Constrain
         equalities=[item for item in system.equalities if item.fact.fact_id in selected],
         ranges=[item for item in system.ranges if item.fact.fact_id in selected],
         broadcasts=[item for item in system.broadcasts if item.fact.fact_id in selected],
+        multiples=[item for item in system.multiples if item.fact.fact_id in selected],
     )
 
 
@@ -93,9 +96,11 @@ def verify_solution(system: ConstraintSystem, result: SolveResult) -> tuple[str,
             errors.append(f"{item.fact.fact_id}: equality has {left} != {right}")
     for item in system.ranges:
         value = item.expression.evaluate(bindings)
-        if value is None:
+        lower = item.lower.evaluate(bindings)
+        upper = None if item.upper is None else item.upper.evaluate(bindings)
+        if value is None or lower is None or (item.upper is not None and upper is None):
             continue
-        if value < item.lower or (item.upper is not None and value > item.upper):
+        if value < lower or (upper is not None and value > upper):
             errors.append(f"{item.fact.fact_id}: range rejects {value}")
     for item in system.broadcasts:
         left, right = item.left.evaluate(bindings), item.right.evaluate(bindings)
@@ -103,6 +108,13 @@ def verify_solution(system: ConstraintSystem, result: SolveResult) -> tuple[str,
             continue
         if not (left == right or left == 1 or right == 1 or (left == 0 and right in {0, 1}) or (right == 0 and left in {0, 1})):
             errors.append(f"{item.fact.fact_id}: {left} and {right} cannot broadcast")
+    for item in system.multiples:
+        left, right = item.left.evaluate(bindings), item.right.evaluate(bindings)
+        if left is None or right is None:
+            continue
+        ok = left == 0 if right == 0 else left % right == 0
+        if not ok:
+            errors.append(f"{item.fact.fact_id}: {left} is not a multiple of {right}")
     return tuple(errors)
 
 

@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ..constraints.expr import parse_dim
+from ..constraints.relations import parse_relations
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
-from .model import Layout, Model, Node, SourceRef, TensorSpec
+from .model import DeclaredRelation, Layout, Model, Node, SourceRef, TensorSpec
 
 
 def load_model(path: str | Path) -> Model:
@@ -47,6 +48,7 @@ def import_model(payload: Mapping[str, Any], *, document: str = "<memory>") -> M
         )
         raw_outputs = _require_list(normalized, "outputs", document)
         outputs = tuple(str(name) for name in raw_outputs)
+        relations = _parse_relations_field(normalized, document)
         model = Model(
             name=str(normalized.get("name") or "unnamed"),
             version=2,
@@ -54,6 +56,7 @@ def import_model(payload: Mapping[str, Any], *, document: str = "<memory>") -> M
             outputs=outputs,
             nodes=nodes,
             metadata=dict(normalized.get("metadata") or {}),
+            relations=relations,
         )
         model.validate_names()
         return model
@@ -102,6 +105,22 @@ def _parse_node(raw: Any, document: str, path: str) -> Node:
         )
     except (KeyError, TypeError) as exc:
         raise _format(f"invalid node: {exc}", document, path) from exc
+
+
+def _parse_relations_field(
+    payload: Mapping[str, Any],
+    document: str,
+) -> tuple[DeclaredRelation, ...]:
+    raw = payload.get("relations")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise _format("relations must be a list", document, "$.relations")
+    try:
+        relations = parse_relations(raw, document=document, path="$.relations")
+    except ValueError as exc:
+        raise _format(str(exc), document, "$.relations") from exc
+    return relations
 
 
 def _upgrade_v1(payload: Mapping[str, Any], document: str) -> dict[str, Any]:

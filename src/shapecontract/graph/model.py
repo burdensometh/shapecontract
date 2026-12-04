@@ -72,6 +72,89 @@ class TensorSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class AxisRef:
+    """A symbolic dimension selected from a declared model input.
+
+    Relations use this form so cross-input alignment is declared explicitly
+    rather than inferred from coincidentally equal symbol names.
+    """
+
+    tensor: str
+    axis: int
+
+    def __post_init__(self) -> None:
+        if not self.tensor:
+            raise ValueError("axis reference requires an input name")
+        if self.axis < 0:
+            raise ValueError("axis reference requires a non-negative axis")
+
+    def render(self) -> str:
+        return f"{self.tensor}[{self.axis}]"
+
+    def to_dict(self) -> dict[str, object]:
+        return {"input": self.tensor, "axis": self.axis}
+
+
+@dataclass(frozen=True, slots=True)
+class DeclaredRelation:
+    """A cross-input dimension relation declared by the model author.
+
+    ``left``, ``right``, ``lower`` and ``upper`` may be dimension expressions
+    or :class:`AxisRef` selectors.  The declaration source is retained so a
+    later conflict can point back at the exact document location.
+    """
+
+    relation_id: str
+    kind: str
+    left: object
+    right: object | None = None
+    lower: object | None = None
+    upper: object | None = None
+    source: SourceRef | None = None
+
+    KINDS = frozenset({"equal", "multiple", "broadcast", "range"})
+
+    def __post_init__(self) -> None:
+        if not self.relation_id:
+            raise ValueError("relation id must not be empty")
+        if self.kind not in self.KINDS:
+            raise ValueError(f"unknown relation kind {self.kind!r}")
+        if self.kind in {"equal", "multiple", "broadcast"} and self.right is None:
+            raise ValueError(f"{self.kind} relation requires a right operand")
+        if self.kind == "range" and self.lower is None:
+            raise ValueError("range relation requires a lower bound")
+
+    def to_dict(self) -> dict[str, object]:
+        result: dict[str, object] = {
+            "id": self.relation_id,
+            "kind": self.kind,
+            "left": _operand_to_dict(self.left),
+        }
+        if self.right is not None:
+            result["right"] = _operand_to_dict(self.right)
+        if self.lower is not None:
+            result["lower"] = _operand_to_dict(self.lower)
+        if self.upper is not None:
+            result["upper"] = _operand_to_dict(self.upper)
+        return result
+
+
+def _operand_to_dict(value: object) -> object:
+    if isinstance(value, AxisRef):
+        return value.to_dict()
+    from ..constraints.expr import DimExpr
+
+    if isinstance(value, DimExpr):
+        if value.op in {"const", "symbol"}:
+            return value.value
+        if value.op == "product":
+            return {"mul": [_operand_to_dict(item) for item in value.args]}
+        if value.op == "sum":
+            return {"add": [_operand_to_dict(item) for item in value.args]}
+    return value
+
+
+@dataclass(frozen=True, slots=True)
 class Node:
     name: str
     op: str
@@ -95,6 +178,7 @@ class Model:
     outputs: tuple[str, ...]
     nodes: tuple[Node, ...]
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    relations: tuple[DeclaredRelation, ...] = ()
 
     def input_map(self) -> dict[str, TensorSpec]:
         return {item.name: item for item in self.inputs}
@@ -125,6 +209,16 @@ class Model:
         missing_outputs = [name for name in self.outputs if name not in seen_tensors]
         if missing_outputs:
             raise ValueError(f"model outputs are not produced: {missing_outputs}")
+        seen_relations: set[str] = set()
+        for relation in self.relations:
+            if relation.relation_id in seen_relations:
+                raise ValueError(f"duplicate relation id {relation.relation_id!r}")
+            seen_relations.add(relation.relation_id)
+            for operand in (relation.left, relation.right, relation.lower, relation.upper):
+                if isinstance(operand, AxisRef) and operand.tensor not in self.input_map():
+                    raise ValueError(
+                        f"relation {relation.relation_id!r} references unknown input {operand.tensor!r}"
+                    )
 
     def iter_sources(self) -> Iterable[SourceRef]:
         for item in self.inputs:
@@ -133,4 +227,7 @@ class Model:
         for node in self.nodes:
             if node.source:
                 yield node.source
+        for relation in self.relations:
+            if relation.source:
+                yield relation.source
 
