@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .diagnostics.errors import ContractError, ErrorCode, Fact
 from .graph.importer import import_model, load_model
@@ -30,6 +30,7 @@ class PreparedRequest:
     plan: MemoryPlan
     cache_hit: bool
     cache_key: str
+    selected_outputs: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +39,7 @@ class RunResult:
     bindings: Mapping[str, int]
     plan: MemoryPlan
     cache_hit: bool
+    selected_outputs: tuple[str, ...]
 
 
 class _PlanCache:
@@ -155,27 +157,37 @@ class ContractModel:
         self,
         inputs: Mapping[str, Tensor],
         *,
+        outputs: Iterable[str] | None = None,
         budget_bytes: int | None = None,
         hooks: FaultHooks | None = None,
     ) -> PreparedRequest:
-        """Validate and plan without allocating or executing numeric buffers."""
+        """Validate and plan without allocating or executing numeric buffers.
+
+        ``outputs`` restricts the request to a subset of the declared model
+        outputs.  Only the dependency cone of the selected outputs is
+        validated and planned, so a shape-incompatible sibling branch cannot
+        block a legitimate partial request; shared producers keep their full
+        constraint set.  The plan cache keys on the selected output set.
+        """
 
         hooks = hooks or FaultHooks()
-        bound = self._binder.bind(self.model, self.inference, inputs)
+        bound = self._binder.bind(self.model, self.inference, inputs, outputs=outputs)
         hooks.fire("after_bind", bound.inputs)
         key = self._cache_key(bound, budget_bytes)
         cached = self._cache.get(key)
         if cached is not None:
-            return PreparedRequest(bound, cached, True, key)
+            return PreparedRequest(bound, cached, True, key, bound.outputs)
         plan = self._planner.plan(
             self.model,
             self.inference,
             bound.shapes,
             budget_bytes=budget_bytes,
+            outputs=bound.outputs,
+            nodes=bound.nodes,
         )
         hooks.fire("after_plan_before_commit", bound.inputs)
         committed = self._cache.commit(key, plan)
-        return PreparedRequest(bound, committed, committed is not plan, key)
+        return PreparedRequest(bound, committed, committed is not plan, key, bound.outputs)
 
     def run_prepared(
         self,
@@ -183,7 +195,13 @@ class ContractModel:
         *,
         hooks: FaultHooks | None = None,
     ) -> RunResult:
-        outputs = self._executor.execute(self.model, prepared.bound.inputs, hooks=hooks)
+        outputs = self._executor.execute(
+            self.model,
+            prepared.bound.inputs,
+            hooks=hooks,
+            outputs=prepared.bound.outputs,
+            nodes=prepared.bound.nodes,
+        )
         for name, tensor in outputs.items():
             expected = prepared.bound.shapes[name]
             if tensor.shape != expected:
@@ -193,28 +211,40 @@ class ContractModel:
                     stage="execute",
                     facts=(Fact(f"output:{name}:shape", "executor and shape contract disagree", owner=name),),
                 )
-        return RunResult(outputs, prepared.bound.bindings, prepared.plan, prepared.cache_hit)
+        return RunResult(
+            outputs,
+            prepared.bound.bindings,
+            prepared.plan,
+            prepared.cache_hit,
+            prepared.bound.outputs,
+        )
 
     def run(
         self,
         inputs: Mapping[str, Tensor],
         *,
+        outputs: Iterable[str] | None = None,
         budget_bytes: int | None = None,
         hooks: FaultHooks | None = None,
     ) -> RunResult:
-        prepared = self.prepare(inputs, budget_bytes=budget_bytes, hooks=hooks)
+        prepared = self.prepare(inputs, outputs=outputs, budget_bytes=budget_bytes, hooks=hooks)
         return self.run_prepared(prepared, hooks=hooks)
 
     def verify(self, result: RunResult, inputs: Mapping[str, Tensor]) -> VerificationResult:
-        """Compare a completed run with the independent small-array executor."""
+        """Compare a completed run with the independent small-array executor.
 
-        return self._checker.compare(self.model, inputs, result.outputs)
+        Only the outputs selected for this run are recomputed and compared;
+        the result records that selection.
+        """
+
+        return self._checker.compare(self.model, inputs, result.outputs, outputs=result.selected_outputs)
 
     def _cache_key(self, bound: BoundRequest, budget_bytes: int | None) -> str:
         payload = {
             "model": self._identity,
             "shapes": sorted((name, list(shape)) for name, shape in bound.shapes.items()),
             "budget": budget_bytes,
+            "outputs": sorted(bound.outputs),
         }
         return hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 

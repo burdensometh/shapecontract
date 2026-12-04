@@ -40,14 +40,25 @@ class Executor:
         inputs: Mapping[str, Tensor],
         *,
         hooks: FaultHooks | None = None,
+        outputs: tuple[str, ...] | None = None,
+        nodes: tuple[str, ...] | None = None,
     ) -> dict[str, Tensor]:
         hooks = hooks or FaultHooks()
+        selected = tuple(model.outputs) if outputs is None else tuple(outputs)
+        if nodes is not None:
+            needed: set[str] | None = set(nodes)
+        elif outputs is not None:
+            needed = set(model.required_nodes(selected))
+        else:
+            needed = None
         tensors = dict(inputs)
         hooks.fire("before_execute", tensors)
         for node in model.nodes:
+            if needed is not None and node.name not in needed:
+                continue
             hooks.fire(f"before_node:{node.name}", tensors)
             try:
-                outputs = self._execute_node(node, [tensors[name] for name in node.inputs])
+                outputs_of_node = self._execute_node(node, [tensors[name] for name in node.inputs])
             except ContractError:
                 raise
             except Exception as exc:
@@ -57,16 +68,16 @@ class Executor:
                     stage="execute",
                     facts=(Fact(f"node:{node.name}:execute", str(exc), source=node.source, owner=node.name),),
                 ) from exc
-            if len(outputs) != len(node.outputs):
+            if len(outputs_of_node) != len(node.outputs):
                 raise ContractError(
                     ErrorCode.EXECUTION,
                     f"node {node.name!r} produced the wrong number of tensors",
                     stage="execute",
                 )
-            tensors.update(zip(node.outputs, outputs))
+            tensors.update(zip(node.outputs, outputs_of_node))
             hooks.fire(f"after_node:{node.name}", tensors)
         hooks.fire("after_execute", tensors)
-        return {name: tensors[name] for name in model.outputs}
+        return {name: tensors[name] for name in selected}
 
     def _execute_node(self, node: Node, inputs: list[Tensor]) -> list[Tensor]:
         if node.op == "identity":

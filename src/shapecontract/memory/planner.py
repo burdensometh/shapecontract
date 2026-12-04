@@ -57,15 +57,23 @@ class MemoryPlanner:
         shapes: Mapping[str, tuple[int, ...]],
         *,
         budget_bytes: int | None = None,
+        outputs: tuple[str, ...] | None = None,
+        nodes: tuple[str, ...] | None = None,
     ) -> MemoryPlan:
-        node_by_name = {node.name: node for node in model.nodes}
-        node_step = {node.name: index for index, node in enumerate(model.nodes)}
-        final_step = len(model.nodes)
+        selected = tuple(model.outputs) if outputs is None else tuple(outputs)
+        if nodes is not None:
+            wanted: set[str] | None = set(nodes)
+        elif outputs is not None:
+            wanted = set(model.required_nodes(selected))
+        else:
+            wanted = None
+        ordered = [node for node in model.nodes if wanted is None or node.name in wanted]
+        final_step = len(ordered)
         last_use: dict[str, int] = {name: -1 for name in inference.tensors}
-        for index, node in enumerate(model.nodes):
+        for index, node in enumerate(ordered):
             for name in node.inputs:
                 last_use[name] = max(last_use[name], index)
-        for name in model.outputs:
+        for name in selected:
             last_use[name] = final_step
 
         allocations: dict[str, Allocation] = {}
@@ -75,7 +83,7 @@ class MemoryPlanner:
         next_buffer = 0
         peak = PeakSnapshot(-1, 0, ())
 
-        for step, node in enumerate(model.nodes):
+        for step, node in enumerate(ordered):
             for name, allocation in list(active.items()):
                 if allocation.last_used_at < step:
                     free.append(_FreeBuffer(allocation.buffer_id, buffers[allocation.buffer_id]))
@@ -123,7 +131,8 @@ class MemoryPlanner:
             )
             raise ContractError(
                 ErrorCode.MEMORY_BUDGET,
-                f"planned peak {peak.nbytes} bytes exceeds budget {budget_bytes} bytes",
+                f"planned peak {peak.nbytes} bytes exceeds budget {budget_bytes} bytes"
+                f" for outputs [{', '.join(selected)}]",
                 stage="plan",
                 facts=facts,
                 details={
@@ -131,6 +140,7 @@ class MemoryPlanner:
                     "budget_bytes": budget_bytes,
                     "peak_step": peak.step,
                     "live_tensors": list(peak.tensors),
+                    "outputs": list(selected),
                 },
             )
 

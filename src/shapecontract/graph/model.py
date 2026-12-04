@@ -106,6 +106,27 @@ class Model:
                 producers[output] = node.name
         return producers
 
+    def required_nodes(self, outputs: Iterable[str]) -> tuple[str, ...]:
+        """Names of nodes that contribute to ``outputs``, in model order.
+
+        The result is the dependency cone of the requested tensors: every
+        node whose output is transitively consumed while producing them.
+        The walk is purely structural; no shape information is consulted.
+        """
+
+        producers = self.tensor_producers()
+        node_map = {node.name: node for node in self.nodes}
+        needed: set[str] = set()
+        frontier = list(outputs)
+        while frontier:
+            tensor = frontier.pop()
+            producer = producers.get(tensor)
+            if producer is None or producer == "<input>" or producer in needed:
+                continue
+            needed.add(producer)
+            frontier.extend(node_map[producer].inputs)
+        return tuple(node.name for node in self.nodes if node.name in needed)
+
     def validate_names(self) -> None:
         seen_tensors = {item.name for item in self.inputs}
         if len(seen_tensors) != len(self.inputs):

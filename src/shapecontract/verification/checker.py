@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import product
 from math import isclose
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from ..graph.model import Model, Node
 from ..runtime.tensor import Tensor, broadcast_shape, normalize_axis
@@ -23,6 +23,7 @@ class VerificationIssue:
 class VerificationResult:
     reference_outputs: Mapping[str, Tensor]
     issues: tuple[VerificationIssue, ...]
+    outputs: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -30,12 +31,26 @@ class VerificationResult:
 
 
 class DifferentialChecker:
-    def reference(self, model: Model, inputs: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    def reference(
+        self,
+        model: Model,
+        inputs: Mapping[str, Tensor],
+        *,
+        outputs: Iterable[str] | None = None,
+    ) -> dict[str, Tensor]:
+        if outputs is None:
+            selected = tuple(model.outputs)
+            needed: set[str] | None = None
+        else:
+            selected = tuple(dict.fromkeys(outputs))
+            needed = set(model.required_nodes(selected))
         tensors = dict(inputs)
         for node in model.nodes:
+            if needed is not None and node.name not in needed:
+                continue
             values = self._node(node, [tensors[name] for name in node.inputs])
             tensors.update(zip(node.outputs, values))
-        return {name: tensors[name] for name in model.outputs}
+        return {name: tensors[name] for name in selected}
 
     def compare(
         self,
@@ -43,11 +58,13 @@ class DifferentialChecker:
         inputs: Mapping[str, Tensor],
         observed: Mapping[str, Tensor],
         *,
+        outputs: Iterable[str] | None = None,
         tolerance: float = 1e-9,
     ) -> VerificationResult:
-        reference = self.reference(model, inputs)
+        selected = tuple(model.outputs) if outputs is None else tuple(dict.fromkeys(outputs))
+        reference = self.reference(model, inputs, outputs=outputs)
         issues: list[VerificationIssue] = []
-        for name in model.outputs:
+        for name in selected:
             if name not in observed:
                 issues.append(VerificationIssue(name, "missing", "observed executor omitted the model output"))
                 continue
@@ -87,7 +104,7 @@ class DifferentialChecker:
                     break
         for name in sorted(observed.keys() - reference.keys()):
             issues.append(VerificationIssue(name, "extra", "observed executor returned an undeclared output"))
-        return VerificationResult(reference, tuple(issues))
+        return VerificationResult(reference, tuple(issues), selected)
 
     def _node(self, node: Node, inputs: list[Tensor]) -> list[Tensor]:
         if node.op == "identity":

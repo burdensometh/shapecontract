@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Mapping
+from typing import Iterable, Mapping
 
 from ..diagnostics.errors import ContractError, ErrorCode, Fact
 from ..graph.model import Layout, Model
@@ -17,6 +17,8 @@ class BoundRequest:
     bindings: Mapping[str, int]
     shapes: Mapping[str, tuple[int, ...]]
     facts: tuple[Fact, ...]
+    outputs: tuple[str, ...]
+    nodes: tuple[str, ...]
 
 
 class RequestBinder:
@@ -25,6 +27,8 @@ class RequestBinder:
         model: Model,
         inference: InferenceResult,
         inputs: Mapping[str, Tensor],
+        *,
+        outputs: Iterable[str] | None = None,
     ) -> BoundRequest:
         expected = model.input_map()
         missing = sorted(expected.keys() - inputs.keys())
@@ -43,8 +47,14 @@ class RequestBinder:
                 stage="bind",
                 details={"inputs": extra},
             )
-
-        system = inference.constraints.clone()
+        selected, node_names = _select_outputs(model, outputs)
+        if outputs is None:
+            system = inference.constraints.clone()
+        else:
+            # A partial request is validated against its dependency cone only:
+            # constraints owned by unselected sibling branches cannot block it,
+            # while shared producers keep their full constraint set.
+            system = inference.constraints.scoped(node_names)
         request_facts: list[Fact] = []
         for name, spec in expected.items():
             tensor = inputs[name]
@@ -80,6 +90,52 @@ class RequestBinder:
                 system.add_equality(expression, concrete, fact)
 
         solved = system.validate_complete({})
-        shapes = inference.concrete_shapes(solved.bindings)
-        return BoundRequest(dict(inputs), solved.bindings, shapes, tuple(request_facts))
+        if outputs is None:
+            shapes = inference.concrete_shapes(solved.bindings)
+        else:
+            keep = set(expected)
+            wanted = set(node_names)
+            for node in model.nodes:
+                if node.name in wanted:
+                    keep.update(node.outputs)
+            shapes = {
+                name: inference.concrete_shape(name, solved.bindings)
+                for name in inference.tensors
+                if name in keep
+            }
+        return BoundRequest(dict(inputs), solved.bindings, shapes, tuple(request_facts), selected, node_names)
 
+
+def _select_outputs(
+    model: Model,
+    outputs: Iterable[str] | None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Normalize the requested outputs and the nodes needed to serve them.
+
+    ``None`` keeps the historical whole-graph request: every declared output
+    and every node, including ones no output depends on.  An explicit
+    selection is validated against the declared outputs and pruned to its
+    dependency cone.
+    """
+
+    if outputs is None:
+        return tuple(model.outputs), tuple(node.name for node in model.nodes)
+    if isinstance(outputs, str):
+        outputs = (outputs,)
+    selected = tuple(dict.fromkeys(outputs))
+    if not selected:
+        raise ContractError(
+            ErrorCode.OUTPUT_UNKNOWN,
+            "request selects no outputs",
+            stage="bind",
+            details={"outputs": [], "available": list(model.outputs)},
+        )
+    unknown = [name for name in selected if name not in model.outputs]
+    if unknown:
+        raise ContractError(
+            ErrorCode.OUTPUT_UNKNOWN,
+            f"unknown model outputs: {', '.join(unknown)}",
+            stage="bind",
+            details={"outputs": list(unknown), "available": list(model.outputs)},
+        )
+    return selected, model.required_nodes(selected)

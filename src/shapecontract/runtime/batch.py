@@ -31,6 +31,7 @@ class BatchRequest:
     request_id: str
     inputs: Mapping[str, Tensor]
     budget_bytes: int | None = None
+    outputs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id:
@@ -178,6 +179,7 @@ class BatchRunner:
             try:
                 prepared = self.model.prepare(
                     request.inputs,
+                    outputs=request.outputs,
                     budget_bytes=request.budget_bytes,
                 )
             except ContractError as error:

@@ -47,6 +47,23 @@ class ConstraintSystem:
     def clone(self) -> "ConstraintSystem":
         return ConstraintSystem(list(self.equalities), list(self.ranges), list(self.broadcasts))
 
+    def scoped(self, node_owners: Iterable[str]) -> "ConstraintSystem":
+        """Clone restricted to constraints owned by the given nodes.
+
+        Ranges are kept whole: they carry input upper-bound contracts that
+        apply to every request.  Equalities and broadcasts are contributed
+        by inference nodes, so only entries owned by ``node_owners``
+        survive; ownerless facts are kept because they cannot be attributed
+        to a pruned node.
+        """
+
+        owners = frozenset(node_owners)
+        return ConstraintSystem(
+            [item for item in self.equalities if item.fact.owner is None or item.fact.owner in owners],
+            list(self.ranges),
+            [item for item in self.broadcasts if item.fact.owner is None or item.fact.owner in owners],
+        )
+
     def add_equality(self, left: object, right: object, fact: Fact) -> None:
         self.equalities.append(Equality(as_expr(left), as_expr(right), fact))
 
